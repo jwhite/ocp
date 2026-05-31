@@ -1,0 +1,35 @@
+name: ocp
+
+services:
+  ocp:
+    build:
+      context: ..
+      dockerfile: .local_instructions/Dockerfile
+    image: 10.0.0.50:5077/ocp:latest
+    container_name: ocp
+    restart: unless-stopped
+    init: true
+    ports:
+      - "3456:3456"
+    environment:
+      CLAUDE_PROXY_PORT: "3456"
+      CLAUDE_BIND: "0.0.0.0"
+      CLAUDE_AUTH_MODE: "multi"
+    volumes:
+      # Persist Claude CLI auth tokens across container recreates.
+      - ocp-claude-home:/home/ocp/.anthropic
+      - ocp-claude-config:/home/ocp/.claude
+      # Persist OCP state (SQLite db with API keys, quotas, usage).
+      - ocp-data:/home/ocp/.ocp
+    networks:
+      - openclaw-network
+
+volumes:
+  ocp-claude-home:
+  ocp-claude-config:
+  ocp-data:
+
+networks:
+  openclaw-network:
+    external: true
+    name: openclaw-network
