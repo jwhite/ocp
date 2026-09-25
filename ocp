@@ -18,11 +18,230 @@ elif [[ -f "$HOME/.ocp/admin-key" ]]; then
 fi
 
 # Wrapper: curl with optional auth
+#
+# Issue #256: on the default single-user install (no OCP_ADMIN_KEY, no ~/.ocp/admin-key)
+# _AUTH_ARGS stays an empty array. GNU bash 3.2.57 -- the last GPLv2 release, which is what
+# macOS ships as /bin/bash for licensing reasons and cannot be updated -- raises "unbound
+# variable" for "${arr[@]}" on a zero-element array under `set -u` (ocp:7), even though POSIX
+# and bash >= 4.4 correctly expand this to nothing. `${_AUTH_ARGS[@]+"${_AUTH_ARGS[@]}"}` is the
+# 3.2-safe idiom: it expands to nothing when the array is empty/unset, and to the array's
+# elements (word-preserving, same as a plain "${_AUTH_ARGS[@]}") otherwise, on every bash version
+# from 3.2 through current. Audited: this is the only user-defined array expansion anywhere in
+# this script (grep for `[@]`/`[*]`) -- every other such expansion is either the unbraced special
+# parameter "$@" (safe on this bash even when empty) or bash's own always-populated
+# ${BASH_SOURCE[0]}.
 _curl() {
-  curl "${_AUTH_ARGS[@]}" "$@"
+  curl "${_AUTH_ARGS[@]+"${_AUTH_ARGS[@]}"}" "$@"
 }
 
 _json() { python3 -m json.tool 2>/dev/null || cat; }
+
+# Issue #242 (audit follow-up to #236): shared graceful-degradation fallback for the read-only
+# display commands' `<curl-or-var> | python3 -c "..."` pipelines (usage/logs/models/keys/
+# settings). Under `set -euo pipefail` (ocp:7), a bare pipeline like this that is NOT
+# inside an if/while condition kills the WHOLE `ocp` invocation the instant python3 exits
+# non-zero — whether because python3 isn't on PATH (bash's own command-not-found, exit 127,
+# exactly #236's repro one level up) or because the formatter itself choked on the response body
+# (malformed JSON, an unexpected shape) — and it does so SILENTLY, because python3 is always the
+# last stage of the pipeline and nothing downstream of it has printed anything yet.
+#
+# Silence is the wrong failure mode here specifically because these are DISPLAY commands: their
+# entire job is to show the operator something. A blank `ocp usage` on a python3-less host reads
+# as "you have no usage," not "the formatter is broken" — the two are indistinguishable without
+# this fix, and the wrong one is what a user will assume. The underlying API call already
+# succeeded by the time python3 runs (curl/`_curl` is always upstream of it in every one of these
+# pipelines) — only the pretty-printing failed — so the right degraded behavior is: say so loudly,
+# and show the real (unformatted) response instead of nothing, so no information is lost even in
+# degraded mode. This matters most for `cmd_keys add`, where the formatted-only view is the ONLY
+# place the newly created key is ever shown ("you won't see it again").
+#
+# `$2` (raw) is optional: call sites that have already captured the upstream response in a
+# variable pass it; call sites with nothing meaningful to fall back to (none currently) may omit
+# it. Returns 1 (never `exit`) so `... || _pyfail "<label>" "$raw"` at each call site degrades
+# that ONE command gracefully without repeating this message nine times, and without ever using
+# `exit` from a nested function (which would be a hazard for any future caller of these functions
+# from a context expecting a `return`, per the `cmd_restart`/`cmd_usage` `exit`-vs-`return`
+# lesson documented at cmd_restart's own comment block).
+_pyfail() {
+  local label="$1" raw="${2:-}"
+  echo "⚠ ${label}: python3 is unavailable or failed to format the response (install/repair python3 for pretty output)." >&2
+  if [[ -n "$raw" ]]; then
+    echo "$raw"
+  fi
+  return 1
+}
+
+# Issue #261 (the pattern #256/#258 partially addressed): a call site that folds curl's own
+# stderr into the captured response body via `2>&1` — `data=$(_curl ... 2>&1) || { echo "proxy
+# unreachable"; exit 1; }` — cannot tell "curl itself never ran" (a local shell/exec fault —
+# curl missing from $PATH, or a bash builtin error firing before curl was ever invoked, e.g. the
+# `set -u` "unbound variable" that used to fire inside `_curl` itself, per #256) apart from
+# "curl ran and the request genuinely failed" (network down, proxy not listening, non-2xx).
+# Both produce a nonzero exit from the `$(...)`, so both got the SAME "proxy unreachable" text —
+# exactly how #256 hid: the shell died three lines before curl would have run, and the reader
+# was pointed at a healthy service instead of the actual fault.
+#
+# `_curl_or_die` never merges the two streams: the wrapped command's own stderr is captured to a
+# private temp file (never /dev/null — discarding it would just trade one misdiagnosis for a
+# silent one), and the exit status plus that captured text decide which message fires. Exit 127
+# is bash's own reserved "command not found" code (curl itself never produces it); exit 126 is
+# bash's own "found, but not executable" code (permission denied, ENOEXEC, a broken interpreter
+# line — this repo has its own history of exactly that shape, a corrupted `claude` native
+# binary). Independent review round 1: curl present but `chmod 000` reproduced exit 126 landing
+# in the "proxy unreachable" branch — the exact headline this issue exists to kill. Both codes,
+# plus "Permission denied"/"bad interpreter" in the captured stderr, now route to the could-not-
+# run branch. (The original text match for "command not found" alongside the 127 check was
+# dropped per the same review: bash's exit 127 already carries the full signal unconditionally,
+# and unlike this issue's own #263 sibling — which inspects a subcommand DISPATCHER's combined
+# stdout+stderr and genuinely needed the text arm removed to avoid a false positive — curl's own
+# stderr can't organically contain that phrase, so the arm was redundant, not merely benign.)
+#
+# Independent review round 1 (security, LOW-MEDIUM): the original mktemp fallback
+# (`errfile="${TMPDIR:-/tmp}/.ocp-curlerr.$$"`, used only if `mktemp` itself failed) created its
+# file via plain shell redirection, not `mktemp` — world-readable (0644 under a standard 022
+# umask, vs. `mktemp`'s 0600) at a PID-predictable path under a typically-shared `/tmp`, and a
+# plain `>` redirect FOLLOWS a pre-existing symlink at that path rather than refusing, so a
+# symlink planted in advance at the predictable name gets its target truncated. The content
+# curl's own stderr carries is normally harmless ("command not found" never echoes the request's
+# own arguments), but under `bash -x` tracing an expanded `Authorization: Bearer <admin key>`
+# would reach stderr and could land in that 0644 file. Fixed by making a `mktemp` failure fatal
+# instead of falling back to a predictable path at all: `mktemp` is a POSIX utility present on
+# every host this repo targets, so losing the ability to run `_curl_or_die` on a hypothetical
+# host without it is an acceptable trade for removing the vulnerable fallback outright. mktemp's
+# own stderr is left unredirected (never `2>/dev/null` — see this file's own #261 lesson) so a
+# genuine `mktemp` failure (e.g. a full or unwritable $TMPDIR) is visible, not swallowed.
+#
+# Usage: `data=$(_curl_or_die "<network-failure label>" _curl -sf ... "$url") || exit 1` — the
+# first argument after the label is the command to run (`_curl` for authenticated call sites,
+# plain `curl` for the unauthenticated ones — cmd_usage's main call, cmd_status, cmd_settings
+# PATCH, and cmd_health, per #273), so this stays a drop-in replacement for the old
+# `<cmd> ... 2>&1) || { echo "Error: <label>"; exit 1; }` shape at each site, byte-identical on
+# the success path and on a genuine network failure (same label text), and message text goes to
+# stderr (matching the sibling display commands' own stderr convention, PR #252 round 1 fix 3 —
+# those three call sites, cmd_usage's two arms plus cmd_keys add, were the ones that review
+# explicitly left untouched at the time).
+# The could-not-run test itself, extracted so `_curl_or_die` and `_curl_probe` cannot drift
+# apart. They previously would have carried two copies of this predicate, and the whole point of
+# the #261 arc is that a local execution fault must never be reported as a remote condition — a
+# second copy is a second chance to get that wrong silently. Callers pass curl's exit status and
+# its captured stderr; see the block above for why each arm is here.
+_curl_is_local_fault() {
+  local status="$1" err="$2"
+  [[ $status -eq 127 ]] || [[ $status -eq 126 ]] || [[ "$err" == *"Permission denied"* ]] || [[ "$err" == *"bad interpreter"* ]]
+}
+
+_curl_or_die() {
+  local network_label="$1"; shift
+  local errfile out status err
+  errfile=$(mktemp "${TMPDIR:-/tmp}/ocp-curlerr.XXXXXX") || {
+    echo "Error: could not create a secure temp file to capture curl's diagnostic output (mktemp failed, see error above) — cannot safely determine why the request failed" >&2
+    return 1
+  }
+  out=$("$@" 2>"$errfile")
+  status=$?
+  err=$(cat "$errfile" 2>/dev/null)
+  rm -f "$errfile"
+  if [[ $status -ne 0 ]]; then
+    if _curl_is_local_fault "$status" "$err"; then
+      echo "Error: could not run curl (${err:-exit status $status}) — this is a local shell/environment fault, not a proxy problem" >&2
+    elif [[ $status -eq 22 ]]; then
+      # Issue #475. Exit 22 is curl's OWN code for "the server answered with an HTTP error and -f
+      # made me fail on it" -- it is produced by nothing else, and it is the opposite of unreachable:
+      # a TCP connection was made and an HTTP response came back. Reporting it under the network
+      # label told an operator "proxy unreachable" about a proxy that had just answered /health,
+      # and hid a 502 whose body named the real fault ("Usage API returned 401 ..."). The body is
+      # gone by this point (-f discards it), so this branch can only say what KIND of failure it
+      # was; a call site that wants the body must fetch without -f (see cmd_usage).
+      #
+      # TWO LABELS FOR TWO FAILURES. The positional label is the NETWORK-failure text and must not
+      # be printed here -- "proxy unreachable" is false for an answered request. A call site whose
+      # HTTP-error case has a more specific meaning (cmd_connect: a refusal on /v1/models means the
+      # key may be bad) sets _CURL_HTTP_ERROR_LABEL for the duration of its call. The first version
+      # of this branch printed one generic line for everyone and OVERRODE cmd_connect's diagnosis
+      # -- its #300 control reddened, which is the control doing its job.
+      echo "Error: ${_CURL_HTTP_ERROR_LABEL:-the proxy answered, but with an HTTP error status — not a connection failure: a connection was made and a response came back; curl -f discarded the body}" >&2
+      [[ -n "$err" ]] && echo "$err" >&2
+    else
+      echo "Error: $network_label" >&2
+      [[ -n "$err" ]] && echo "$err" >&2
+    fi
+    return 1
+  fi
+  printf '%s' "$out"
+  return 0
+}
+
+# Issue #325. Run one resolved restart command, retrying a bounded number of times.
+#
+# A restart is stop+start. When the start half fails, the caller has not "failed to restart" —
+# it has STOPPED a healthy service and left it stopped. That happened in production: on macOS the
+# resolver emits `launchctl bootout …` then `launchctl bootstrap …`; bootout succeeded, bootstrap
+# returned EIO ("5: Input/output error"), and `cmd_restart` printed "✗ Restart command failed."
+# and returned 1 with the proxy unloaded and the port dead.
+#
+# Retry, because the observed failure was TRANSIENT and one retry was enough: the identical
+# bootstrap succeeded by hand seconds later, unchanged plist, unchanged domain, and `ocp update`
+# ran the same two commands successfully minutes afterwards. The most plausible cause is a race
+# against the bootout that just completed, which is exactly the shape a short backoff fixes.
+#
+# `|| rc=$?` rather than a bare `eval` under `set -euo pipefail` (ocp:7): a bare failing eval
+# aborts the whole script, which would reintroduce the defect in a louder form — see the same
+# note on `_curl_probe`'s call sites, where this was a real bug caught by its own tests.
+_restart_exec_retry() {
+  local cmd="$1" attempts="${2:-3}" i rc
+  for (( i = 1; i <= attempts; i++ )); do
+    rc=0
+    eval "$cmd" || rc=$?
+    [[ $rc -eq 0 ]] && return 0
+    if (( i < attempts )); then
+      echo "    attempt $i/$attempts failed (exit $rc) — retrying in ${i}s" >&2
+      sleep "$i"
+    else
+      echo "    attempt $i/$attempts failed (exit $rc) — giving up on this command" >&2
+    fi
+  done
+  return 1
+}
+
+# The verdict-shaped sibling of `_curl_or_die` (#296, #299, #300).
+#
+# `_curl_or_die` exists for the sites that want a PAYLOAD: it returns 1 for both failure kinds
+# because the caller is going to abort either way, and the distinction lives only in the message.
+# The sites this helper serves want a VERDICT they then narrate themselves — "LAN-accessible",
+# "restarted successfully" — and for those, collapsing the two kinds into one nonzero is the
+# defect, not a presentational detail: the caller's `else` branch asserts a specific cause
+# ("bound to localhost only", "proxy not responding") that is simply false when the real fault
+# was that curl could not be run at all. So this returns three states and lets the caller say
+# only what it actually knows:
+#
+#   0 — the request succeeded.
+#   1 — curl ran and the request failed. A genuine remote/network condition; the caller MAY
+#       state a conclusion about the proxy.
+#   2 — curl could not be run, or its stderr could not be captured. A LOCAL fault; the caller
+#       MUST NOT state any conclusion about the proxy, because it has no evidence about it.
+#
+# stdout is discarded (these callers want the verdict, never the body); curl's own stderr is
+# captured to a private temp file and surfaced, never `2>/dev/null` — discarding it is what hid
+# all three of these sites through three separate enumeration passes.
+
+_curl_probe() {
+  local errfile status err
+  errfile=$(mktemp "${TMPDIR:-/tmp}/ocp-curlerr.XXXXXX") || {
+    echo "Error: could not create a secure temp file to capture curl's diagnostic output (mktemp failed, see error above) — cannot safely determine why the probe failed" >&2
+    return 2
+  }
+  "$@" >/dev/null 2>"$errfile"
+  status=$?
+  err=$(cat "$errfile" 2>/dev/null)
+  rm -f "$errfile"
+  [[ $status -eq 0 ]] && return 0
+  if _curl_is_local_fault "$status" "$err"; then
+    echo "Error: could not run curl (${err:-exit status $status}) — this is a local shell/environment fault, not a proxy problem" >&2
+    return 2
+  fi
+  [[ -n "$err" ]] && echo "$err" >&2
+  return 1
+}
 
 _bar() {
   local pct=$1 width=20
@@ -53,7 +272,7 @@ EOF
 cmd_usage() {
   if [[ "${1:-}" == "--by-key" ]]; then
     local data
-    data=$(_curl -sf --max-time 15 "$PROXY/api/usage" 2>&1) || { echo "Error: proxy unreachable or usage API not available"; exit 1; }
+    data=$(_CURL_HTTP_ERROR_LABEL="the proxy refused /api/usage — unauthorized, or the usage API is not available (is OCP_ADMIN_KEY set and correct?)" _curl_or_die "proxy unreachable" _curl -sf --max-time 15 "$PROXY/api/usage") || exit 1
     echo "$data" | python3 -c "
 import sys, json
 d = json.loads(sys.stdin.read())
@@ -69,12 +288,43 @@ else:
     for k in by_key:
         avg_t = f'{k[\"avg_elapsed_ms\"]/1000:.1f}s' if k['avg_elapsed_ms'] else '-'
         print(f'  {k[\"key_name\"]:<20} {k[\"requests\"]:>5} {k[\"successes\"]:>4} {k[\"errors\"]:>4} {avg_t:>9} {k[\"last_request\"]:<20}')
-"
+" || _pyfail "Could not format per-key usage data" "$data"
     return
   fi
 
-  local data
-  data=$(curl -sf --max-time 15 "$PROXY/usage" 2>&1) || { echo "Error: proxy unreachable"; exit 1; }
+  # Issue #475. Fetched WITHOUT -f and with the status code appended, so a non-2xx keeps its body:
+  # for /usage that body carries the one sentence that names the real fault ("Usage API returned
+  # 401 with no rate-limit headers"), and with -f it was thrown away and replaced by "proxy
+  # unreachable" -- the headline this script's own _curl_or_die comment exists to kill, reported
+  # about a proxy that had just answered. Transport failures still go through _curl_or_die's
+  # network branch (curl exits non-zero on those with or without -f); only the "answered, badly"
+  # case changes, and it now says so and shows what the proxy said.
+  local data raw code
+  raw=$(_curl_or_die "proxy unreachable" curl -s --max-time 15 -w '\n%{http_code}' "$PROXY/usage") || exit 1
+  code="${raw##*$'\n'}"
+  data="${raw%$'\n'*}"
+  if [[ ! "$code" =~ ^2[0-9][0-9]$ ]]; then
+    echo "Error: the proxy answered HTTP $code for /usage (it is reachable — this is what it said):" >&2
+    # Read stdin ONCE. The first version read it again inside `except`, by which point the `try`
+    # had drained it -- so a non-JSON body (nginx's "Bad Gateway", or a JSON array) printed two
+    # spaces and nothing else, and the `|| echo` fallback never fired because the pipeline had
+    # succeeded. Found by review; the test now feeds a non-JSON body as well as a JSON one.
+    # The body is echoed to a TERMINAL and comes from the network, so control characters are
+    # stripped and both paths are capped -- a reverse proxy in front of OCP could otherwise put
+    # escape sequences on the operator's screen. (Review: -f used to discard this body entirely.)
+    echo "$data" | python3 -c "
+import sys, json, re
+raw = sys.stdin.read()
+clean = lambda t: re.sub(r'[\x00-\x08\x0b-\x1f\x7f]', '', str(t))[:300]
+try:
+    d = json.loads(raw)
+    msg = d.get('error') if isinstance(d, dict) else None
+    print('  ' + clean(msg if msg else d))
+except Exception:
+    print('  ' + clean(raw))
+" >&2 2>/dev/null || echo "  $(printf '%s' "${data:0:300}" | tr -d '\000-\010\013-\037\177')" >&2
+    exit 1
+  fi
 
   echo "$data" | python3 -c "
 import sys, json
@@ -120,7 +370,7 @@ else:
 
 print()
 print(f'Proxy: up {px[\"uptime\"]} | {px[\"totalRequests\"]} reqs | {px[\"activeRequests\"]} active | {px[\"errors\"]} err | {px[\"timeouts\"]} timeout')
-"
+" || _pyfail "Could not format usage data" "$data"
 }
 
 # ── status ───────────────────────────────────────────────────────────────
@@ -133,7 +383,23 @@ EOF
 }
 
 cmd_status() {
-  curl -sf --max-time 15 "$PROXY/status" | _json
+  # Issue #273 (found during independent review of #261/#267): this was a BARE pipeline with no
+  # failure handling -- `curl -sf ... | _json` -- and under `-sf` (silent + fail-on-HTTP-error)
+  # curl suppresses its OWN diagnostic text on a genuine connection failure too, not just HTTP
+  # error bodies, so a real "the proxy is down" case produced status=7 with stdout AND stderr
+  # both completely empty (verified directly, not assumed: a real curl against a closed port
+  # exits 7 silently on both streams; a shadow-stubbed curl exiting 127, simulating "not on
+  # $PATH", is exactly as silent). This is the command an operator runs FIRST when something
+  # looks wrong, and it used to answer by saying nothing at all.
+  #
+  # Routed through `_curl_or_die` (#261/#267) like the other captured-assignment sites, but this
+  # one needs a second stage afterward that none of the three #261 sites needed: `_json`'s own
+  # `python3 -m json.tool 2>/dev/null || cat` pretty-printer. Capture the verified-successful body
+  # first, THEN pipe it into `_json` -- a formatter failure still degrades to the raw JSON via
+  # `_json`'s own `cat` fallback rather than losing the response a second time.
+  local data
+  data=$(_curl_or_die "proxy unreachable" curl -sf --max-time 15 "$PROXY/status") || exit 1
+  echo "$data" | _json
 }
 
 # ── health ───────────────────────────────────────────────────────────────
@@ -141,14 +407,21 @@ cmd_health_help() {
   cat <<'EOF'
 ocp health — Proxy health and diagnostics
 
-Shows proxy status, version, uptime, auth, config, sessions, and recent errors.
+Shows proxy status, version, uptime, auth, config, and recent errors.
 
 Usage: ocp health
 EOF
 }
 
 cmd_health() {
-  curl -sf --max-time 10 "$PROXY/health" | _json
+  # Issue #273 (found during this PR's own independent review, Iron Rule 10 — not in #273's own
+  # text): byte-for-byte the same bare-pipeline shape `cmd_status` had pre-fix, and just as
+  # silent for the identical reason -- see that function's own comment block above for the full
+  # verified repro (curl exits 7 silently on a real connection failure under -sf; a shadow-
+  # stubbed curl exiting 127 is exactly as silent). Same fix, same shape.
+  local data
+  data=$(_curl_or_die "proxy unreachable" curl -sf --max-time 10 "$PROXY/health") || exit 1
+  echo "$data" | _json
 }
 
 # ── logs ─────────────────────────────────────────────────────────────────
@@ -172,7 +445,14 @@ EOF
 cmd_logs() {
   local n=${1:-20}
   local level=${2:-error}
-  curl -sf --max-time 10 "$PROXY/logs?n=$n&level=$level" | python3 -c "
+  local data
+  # Issue #278 (#273's own deferred follow-up): routed through `_curl_or_die` (#261/#267/#273)
+  # like the other captured-assignment sites, so a curl-exec failure (curl missing from $PATH,
+  # permission denied, corrupted binary) is no longer misreported as "proxy unreachable" — same
+  # drop-in shape, `|| return 1` preserved (this function is reached via ocp's outer dispatch, not
+  # a top-level exit-on-failure path).
+  data=$(_curl_or_die "proxy unreachable" curl -sf --max-time 10 "$PROXY/logs?n=$n&level=$level") || return 1
+  echo "$data" | python3 -c "
 import sys, json
 d = json.loads(sys.stdin.read())
 entries = d.get('entries', [])
@@ -192,7 +472,7 @@ else:
             if model: parts.append(model)
             if extra: parts.append(extra)
             print(' | '.join(parts))
-"
+" || _pyfail "Could not format log entries" "$data"
 }
 
 # ── models ───────────────────────────────────────────────────────────────
@@ -205,52 +485,20 @@ EOF
 }
 
 cmd_models() {
-  curl -sf --max-time 5 "$PROXY/v1/models" | python3 -c "
+  local data
+  # Issue #278 (same shape as cmd_logs above, see its comment).
+  data=$(_curl_or_die "proxy unreachable" curl -sf --max-time 5 "$PROXY/v1/models") || return 1
+  echo "$data" | python3 -c "
 import sys, json
 d = json.loads(sys.stdin.read())
 for m in d.get('data', []):
     print(f\"  {m['id']}\")
-"
+" || _pyfail "Could not format model list" "$data"
 }
 
-# ── sessions ─────────────────────────────────────────────────────────────
-cmd_sessions_help() {
-  cat <<'EOF'
-ocp sessions — List active CLI sessions
-
-Usage: ocp sessions
-EOF
-}
-
-cmd_sessions() {
-  curl -sf --max-time 5 "$PROXY/sessions" | python3 -c "
-import sys, json
-d = json.loads(sys.stdin.read())
-sessions = d.get('sessions', [])
-if not sessions:
-    print('No active sessions.')
-else:
-    for s in sessions:
-        print(f\"  {s['id'][:16]}...  model={s['model']}  msgs={s['messages']}  last={s['lastUsed']}\")
-"
-}
-
-# ── clear ────────────────────────────────────────────────────────────────
-cmd_clear_help() {
-  cat <<'EOF'
-ocp clear — Clear all active CLI sessions
-
-Usage: ocp clear
-EOF
-}
-
-cmd_clear() {
-  local result
-  result=$(curl -sf --max-time 5 -X DELETE "$PROXY/sessions")
-  local count
-  count=$(echo "$result" | python3 -c "import sys,json; print(json.loads(sys.stdin.read())['cleared'])")
-  echo "Cleared $count sessions."
-}
+# `ocp sessions` and `ocp clear` were REMOVED under ADR 0016 with the GET|DELETE /sessions
+# endpoints they called. Both printed a constant: the proxy's sessions Map has had no writer
+# since PR #103, so the list was always empty and the clear always reported 0.
 
 # ── keys ────────────────────────────────────────────────────────────────
 cmd_keys_help() {
@@ -274,9 +522,16 @@ cmd_keys() {
     add)
       if [[ -z "${2:-}" ]]; then echo "Usage: ocp keys add <name>"; return 1; fi
       local result
-      result=$(_curl -sf --max-time 5 -X POST "$PROXY/api/keys" \
+      result=$(_CURL_HTTP_ERROR_LABEL="the proxy refused the key request — unauthorized, or key management not available (is OCP_ADMIN_KEY set and correct?)" \
+        _curl_or_die "proxy unreachable" _curl -sf --max-time 5 -X POST "$PROXY/api/keys" \
         -H "Content-Type: application/json" \
-        -d "{\"name\": \"$2\"}" 2>&1) || { echo "Error: proxy unreachable or unauthorized"; exit 1; }
+        -d "{\"name\": \"$2\"}") || exit 1
+      # Issue #242: this is the highest-stakes of the nine `_pyfail` sites — the formatted view
+      # below is the ONLY place the newly created key is ever shown ("you won't see it again").
+      # A silent death here (python3 missing/broken) would mean the key was created (the POST
+      # above already succeeded) but never seen, with no way to retrieve it again short of
+      # revoking and recreating. _pyfail's raw-JSON dump is load-bearing for this site
+      # specifically: it is what keeps the key from being lost.
       echo "$result" | python3 -c "
 import sys, json
 d = json.loads(sys.stdin.read())
@@ -289,24 +544,43 @@ if 'key' in d:
     print(f'  Configure in IDE: OPENAI_API_KEY={d[\"key\"]}')
 else:
     print(f'✗ {d.get(\"error\", \"Unknown error\")}')
-"
+" || _pyfail "Could not format the new key response — the raw response below still contains the key" "$result"
       ;;
     revoke)
       if [[ -z "${2:-}" ]]; then echo "Usage: ocp keys revoke <name|id>"; return 1; fi
-      _curl -sf --max-time 5 -X DELETE "$PROXY/api/keys/$2" | python3 -c "
+      local result
+      # Issue #278 (same shape as cmd_logs above, see its comment) — kept on `_curl` (not bare
+      # curl): `_curl` adds the admin-key auth header via `_AUTH_ARGS`, dropping it here would
+      # silently break authenticated revoke requests.
+      result=$(_CURL_HTTP_ERROR_LABEL="the proxy refused the revoke — unauthorized, or no such key (is OCP_ADMIN_KEY set and correct?)" \
+        _curl_or_die "proxy unreachable" _curl -sf --max-time 5 -X DELETE "$PROXY/api/keys/$2") || return 1
+      echo "$result" | python3 -c "
 import sys, json
 d = json.loads(sys.stdin.read())
 if d.get('revoked'):
     print(f'✓ Key \"{d[\"idOrName\"]}\" revoked.')
 else:
     print(f'✗ Key not found or already revoked.')
-"
+" || _pyfail "Could not format the revoke response" "$result"
       ;;
     --help|-h)
       cmd_keys_help
       ;;
     "")
-      _curl -sf --max-time 5 "$PROXY/api/keys" | python3 -c "
+      # Issue #242 review round 1 (the "10th site"): this was the ONE call site the original
+      # audit found already carrying SOME fallback -- but that fallback was a single umbrella
+      # `2>/dev/null || { generic message; exit 1; }` covering BOTH a curl failure AND a python3
+      # failure with the SAME misdiagnosis-prone text ("proxy unreachable or key management not
+      # available") regardless of which one actually happened -- the identical class of problem
+      # the other nine sites were fixed for, just with a fallback present instead of absent.
+      # Split the same way as every other site: capture curl's own result first (so a genuine
+      # unreachable proxy still gets its own accurate message), then let python3's failure route
+      # through the shared `_pyfail` helper (raw JSON preserved, not swallowed by `2>/dev/null`).
+      local data
+      # Issue #278 (same shape as cmd_logs above, see its comment) — kept on `_curl` (not bare
+      # curl): dropping it here would silently break authenticated list requests.
+      data=$(_CURL_HTTP_ERROR_LABEL="the proxy refused the key listing — unauthorized, or key management not available (is OCP_ADMIN_KEY set and correct?)" _curl_or_die "proxy unreachable" _curl -sf --max-time 5 "$PROXY/api/keys") || return 1
+      echo "$data" | python3 -c "
 import sys, json
 d = json.loads(sys.stdin.read())
 keys = d.get('keys', [])
@@ -319,7 +593,7 @@ else:
     for k in keys:
         status = '✗ revoked' if k['revoked'] else '✓ active'
         print(f'  {k[\"name\"]:<20} {k[\"keyPreview\"]:<20} {status}  {k[\"created_at\"]}')
-" 2>/dev/null || { echo "Error: proxy unreachable or key management not available"; exit 1; }
+" || _pyfail "Could not format the API keys list" "$data"
       ;;
     *)
       echo "Unknown subcommand: $1"; cmd_keys_help; return 1 ;;
@@ -383,13 +657,22 @@ cmd_connect() {
   echo ""
 
   # Step 1: Test connectivity via /health
+  #
+  # Issue #278: this used to be `curl ... 2>/dev/null`, a TRUE silence (unlike the seven other
+  # sites this issue fixes, which at least let bash's own diagnostic through unredirected) — a
+  # curl-exec failure here (curl missing from $PATH on the machine running `ocp connect`) reported
+  # "Cannot reach $base_url/health" with zero evidence the LOCAL curl binary, not the REMOTE peer,
+  # was the actual fault. Routed through `_curl_or_die` (#261/#267/#273) like the other seven, with
+  # one difference: `_curl_or_die`'s plain "Error: <label>" doesn't carry this function's own
+  # "Make sure OCP is running..." hint, and that hint would be WRONG advice on the local-fault
+  # branch (a missing local curl has nothing to do with whether the remote OCP is running) — so
+  # the hint is folded into the label itself, which only ever surfaces on the genuine-network-
+  # failure branch. Also fixes an independent, previously-uncalled-out defect found while doing
+  # this: neither original `echo` had `>&2`, so the diagnostic landed on STDOUT — unlike every one
+  # of this issue's other seven sites and unlike `_curl_or_die`'s own stderr convention.
   echo "  Checking connectivity..."
   local health_json
-  health_json=$(curl -sf --max-time 10 "$base_url/health" 2>/dev/null) || {
-    echo "  ✗ Cannot reach $base_url/health"
-    echo "    Make sure OCP is running on $host and bound to 0.0.0.0 (LAN mode)."
-    return 1
-  }
+  health_json=$(_curl_or_die "Cannot reach $base_url/health — make sure OCP is running on $host and bound to 0.0.0.0 (LAN mode)" curl -sf --max-time 10 "$base_url/health") || return 1
   echo "  ✓ Connected"
   echo ""
 
@@ -422,17 +705,30 @@ cmd_connect() {
 
   # Step 4: Test API access via /v1/models
   echo "  Testing API access..."
+  # #300: both of these were bare curl, the second with `2>/dev/null`. `cmd_connect`'s FIRST
+  # probe was converted in #286; these later steps in the same function were not, so the command
+  # a new user runs against an unverified machine told them the truth once and then guessed
+  # twice. Routed through `_curl_or_die`, which separates "curl could not be run here" from "the
+  # remote refused" and prints whichever actually happened.
   local models_out models_ok=0
+  # #475: the refusal text is the HTTP-error label (a 401/403 is exit 22 under -f), and the network
+  # label says what a connection failure means here. Before #475 one label served both, which was
+  # right for this site by accident and wrong for the /usage sites.
   if [[ -n "$key" ]]; then
-    models_out=$(curl -sf --max-time 10 \
-      -H "Authorization: Bearer $key" \
-      "$base_url/v1/models" 2>/dev/null) && models_ok=1
+    models_out=$(_CURL_HTTP_ERROR_LABEL="API access failed — the remote refused or did not serve /v1/models (the key may be invalid or revoked)" \
+      _curl_or_die "API access failed — could not reach $base_url" \
+      curl -sf --max-time 10 -H "Authorization: Bearer $key" "$base_url/v1/models") && models_ok=1
   else
-    models_out=$(curl -sf --max-time 10 "$base_url/v1/models" 2>/dev/null) && models_ok=1
+    models_out=$(_CURL_HTTP_ERROR_LABEL="API access failed — the remote refused or did not serve /v1/models" \
+      _curl_or_die "API access failed — could not reach $base_url" \
+      curl -sf --max-time 10 "$base_url/v1/models") && models_ok=1
   fi
 
   if [[ $models_ok -eq 0 ]]; then
-    echo "  ✗ API access failed — key may be invalid or revoked."
+    # The cause is stated above by `_curl_or_die`, and it is one of two DIFFERENT causes. This
+    # line used to assert "key may be invalid or revoked" for both, which sends someone whose
+    # own curl is missing to go regenerate a perfectly good key.
+    echo "  ✗ API access failed (see error above)."
     return 1
   fi
   local model_count
@@ -495,18 +791,26 @@ PYEOF
   # Step 8: Quick smoke test — send a minimal chat completion
   echo "  Running smoke test..."
   local chat_payload='{"model":"claude-haiku-4-5-20251001","messages":[{"role":"user","content":"Reply with OK only."}],"max_tokens":10}'
+  # #300, sites 4 and 5. The issue enumerated the two /v1/models steps; these two were found by
+  # the guard added with this change rather than by reading, which is the whole argument for
+  # having the guard — three prior enumeration passes (#261, #273, #278) each believed they had
+  # the complete list, and each was assembled by eye.
   local chat_out chat_ok=0
   if [[ -n "$key" ]]; then
-    chat_out=$(curl -sf --max-time 30 \
+    chat_out=$(_CURL_HTTP_ERROR_LABEL="smoke test failed — the remote is reachable but did not complete a chat request" \
+      _curl_or_die "smoke test failed — could not reach $base_url" \
+      curl -sf --max-time 30 \
       -H "Authorization: Bearer $key" \
       -H "Content-Type: application/json" \
       -d "$chat_payload" \
-      "$base_url/v1/chat/completions" 2>/dev/null) && chat_ok=1
+      "$base_url/v1/chat/completions") && chat_ok=1
   else
-    chat_out=$(curl -sf --max-time 30 \
+    chat_out=$(_CURL_HTTP_ERROR_LABEL="smoke test failed — the remote is reachable but did not complete a chat request" \
+      _curl_or_die "smoke test failed — could not reach $base_url" \
+      curl -sf --max-time 30 \
       -H "Content-Type: application/json" \
       -d "$chat_payload" \
-      "$base_url/v1/chat/completions" 2>/dev/null) && chat_ok=1
+      "$base_url/v1/chat/completions") && chat_ok=1
   fi
 
   if [[ $chat_ok -eq 1 ]]; then
@@ -514,8 +818,11 @@ PYEOF
     reply=$(echo "$chat_out" | python3 -c "import sys,json; d=json.loads(sys.stdin.read()); print(d['choices'][0]['message']['content'].strip())" 2>/dev/null || echo "(response received)")
     echo "  ✓ Smoke test passed: $reply"
   else
-    echo "  ⚠ Smoke test failed (proxy is reachable but chat completion did not succeed)."
-    echo "    The env vars have still been written. Check the remote OCP logs."
+    # The parenthetical used to assert "proxy is reachable" unconditionally — untrue, and
+    # misleading in the specific direction of "go read the REMOTE logs", when the fault may be
+    # entirely local. `_curl_or_die` has already said which it was.
+    echo "  ⚠ Smoke test failed (see error above)."
+    echo "    The env vars have still been written."
   fi
 
   echo ""
@@ -553,15 +860,36 @@ cmd_lan() {
   echo "  Dashboard: http://$ip:$port/dashboard"
   echo ""
 
-  if curl -sf --max-time 2 "http://$ip:$port/health" > /dev/null 2>&1; then
-    echo "  Status: ✓ LAN-accessible"
-  else
-    echo "  Status: ✗ Not LAN-accessible (bound to localhost only)"
-    echo ""
-    echo "  To enable LAN mode, set env var and restart:"
-    echo "    CLAUDE_BIND=0.0.0.0"
-    echo "    ocp restart"
-  fi
+  # #296: this was a bare `curl ... >/dev/null 2>&1` whose `else` branch asserted "bound to
+  # localhost only" — a specific claim about the PROXY — for every nonzero exit, including a curl
+  # that could not be run at all. The remediation printed underneath then sends the operator to
+  # change `CLAUDE_BIND` and restart a service that was never the problem. Three states now, and
+  # the local-fault one deliberately declines to characterise the bind address.
+  # `|| lan_rc=$?` is load-bearing, not style: this file runs under `set -e` (ocp:7), so a bare
+  # `_curl_probe ...` on its own line terminates the whole script the instant it returns nonzero —
+  # which is every failing case, i.e. exactly the cases this fix exists to narrate. Caught by this
+  # change's own tests: the first run printed cmd_lan's header and then simply stopped, with no
+  # status line at all and an empty stderr.
+  local lan_rc=0
+  _curl_probe curl -sf --max-time 2 "http://$ip:$port/health" || lan_rc=$?
+  case $lan_rc in
+    0)
+      echo "  Status: ✓ LAN-accessible"
+      ;;
+    2)
+      echo "  Status: ? Undetermined — curl could not be run on THIS machine (see error above)"
+      echo ""
+      echo "  This says nothing about the proxy's bind address. Fix the local curl first,"
+      echo "  then re-run 'ocp lan'."
+      ;;
+    *)
+      echo "  Status: ✗ Not LAN-accessible (bound to localhost only)"
+      echo ""
+      echo "  To enable LAN mode, set env var and restart:"
+      echo "    CLAUDE_BIND=0.0.0.0"
+      echo "    ocp restart"
+      ;;
+  esac
 }
 
 # ── restart ──────────────────────────────────────────────────────────────
@@ -574,67 +902,236 @@ Usage:
   ocp restart gateway    Restart the OpenClaw gateway
                          (briefly disconnects all Telegram/Discord bots)
 
+Exit status (changed in #325): 0 means the proxy ANSWERS /health afterwards,
+not that every restart command succeeded. A command can fail after retries and
+still exit 0 if the proxy is serving — that case prints a warning rather than a
+plain success. Exit 1 means either the proxy is not answering, or its state
+could not be determined. A script keying on exit 0 as "the restart commands
+ran cleanly" should read the output, not just the status.
+
 Note (macOS): restart does a full launchctl bootout + bootstrap, NOT
 `kickstart -k`. bootout+bootstrap re-reads the plist's EnvironmentVariables,
 so an env change you made (e.g. CLAUDE_BIND, CLAUDE_CODE_OAUTH_TOKEN) actually
 takes effect. `kickstart -k` only re-execs the process and reuses launchd's
 cached env, so env edits would be silently ignored. (Linux systemctl already
 re-reads its EnvironmentFile on restart.)
-EOF
-}
 
-# macOS only: reload a launchd agent via bootout + bootstrap so plist
-# EnvironmentVariables are re-read (kickstart -k would reuse the cached env).
-# Args: <uid> <label> <plist-path>. Returns 0 iff bootstrap succeeds.
-_launchd_reload() {
-  local uid="$1" label="$2" plist="$3"
-  [[ -f "$plist" ]] || return 1
-  # bootout may legitimately fail if the agent is not currently loaded — that's fine,
-  # we only require the subsequent bootstrap to succeed (the load that re-reads env).
-  launchctl bootout "gui/$uid/$label" 2>/dev/null || true
-  launchctl bootstrap "gui/$uid" "$plist" 2>/dev/null
+The restart target (which systemd unit / launchd job actually owns the OCP
+port) is resolved automatically before anything is restarted — see issue
+#215 / #224 and scripts/lib/restart-unit.mjs. If it can't be determined
+safely, this refuses loudly instead of guessing.
+EOF
 }
 
 cmd_restart() {
   if [[ "${1:-}" == "gateway" ]]; then
     echo "Restarting gateway..."
-    openclaw gateway restart 2>&1
+    # Issue #263 (the #261 pattern's instance inside cmd_restart, itself the follow-up to
+    # #242's `_pyfail`): a bare `openclaw gateway restart 2>&1` with no `||` handling meant
+    # `set -e` (ocp:7) killed the ENTIRE `ocp` process the instant `openclaw` was missing from
+    # $PATH (bash's own "command not found", exit 127) -- with no OCP-level framing at all, and
+    # no way to tell that apart from openclaw being installed but its OWN restart genuinely
+    # failing, which produced the identical unframed-death shape. OpenClaw is an OPTIONAL
+    # sibling tool (AGENTS.md "What this project is"): its absence is a normal configuration,
+    # not a fault, so it gets its own branch here rather than folding into the generic
+    # `_curl_or_die`-style "could not run" message #261 uses for curl -- "not found on $PATH" is
+    # reported once, calmly, and this function returns SUCCESS (0); "installed and failed" is
+    # the opposite: openclaw's own combined output is preserved (2>&1 here is safe -- it feeds a
+    # visible failure message, not a misdiagnosis, unlike the #261 pattern) and surfaced loudly
+    # on stderr with a nonzero return, because that IS the operator's gateway breaking. This
+    # branch is reached only via an explicit `ocp restart gateway`: the no-argument
+    # `( cmd_restart )` call sites on the update/recovery path take the PROXY branch below,
+    # never this one (independent review corrected this issue's original scope claim).
+    #
+    # Independent review round 1 (blocking): the classifier here used to also check
+    # `[[ "$gw_out" == *"command not found"* ]]` -- a text-substring match against COMBINED
+    # (2>&1) output -- alongside the exit-127 check. Removing it left the suite green; it
+    # carried zero tested behavior. What it did carry was false-positive surface worse than
+    # #261's analogous curl-side check (which only ever inspects curl's own stderr, never a
+    # response body): openclaw is a subcommand dispatcher that shells out, so a genuinely
+    # FAILING, INSTALLED openclaw can print "command not found" as part of its OWN diagnostic
+    # output (e.g. a plugin/dependency lookup message) -- reintroducing this issue's own defect
+    # through the very marker meant to fix it: a real gateway failure silently reported as a
+    # successful no-op. Bash guarantees exit 127 for "command not found" unconditionally, so the
+    # numeric check alone already carries the full signal. Removed.
+    local gw_out gw_status=0
+    gw_out=$(openclaw gateway restart 2>&1) || gw_status=$?
+    if [[ $gw_status -eq 127 ]]; then
+      # Independent review round 1: this message reports what PATH-lookup semantics actually
+      # established -- NOT "OpenClaw is not installed". A non-interactive shell's $PATH (e.g. a
+      # bare `ssh host 'ocp restart gateway'`) can omit directories an interactive login
+      # shell's $PATH includes, so this exact branch can fire on a host where OpenClaw is
+      # installed, configured, and running. Overclaiming "not installed" here would be a
+      # second wrong diagnosis stacked on top of the one #263 exists to fix -- say only what
+      # was actually observed.
+      echo "  OpenClaw was not found on \$PATH — skipping gateway restart (it is an optional sibling tool, not a proxy dependency; this reports what this shell's \$PATH resolved, not whether OpenClaw is actually installed — a non-interactive \$PATH can differ from an interactive one's)."
+      return 0
+    fi
+    if [[ $gw_status -ne 0 ]]; then
+      echo "✗ openclaw gateway restart failed (exit $gw_status):" >&2
+      echo "$gw_out" >&2
+      return 1
+    fi
+    [[ -n "$gw_out" ]] && echo "$gw_out"
+    echo "✓ Gateway restarted."
   else
     echo "Restarting proxy..."
-    # Try current service name, then legacy, then manual restart.
-    # macOS: bootout+bootstrap (re-reads plist EnvironmentVariables — see cmd_restart_help).
-    # Linux: systemctl --user restart already re-reads its EnvironmentFile.
-    local uid
-    uid=$(id -u)
-    if _launchd_reload "$uid" "dev.ocp.proxy" "$HOME/Library/LaunchAgents/dev.ocp.proxy.plist"; then
-      true
-    elif _launchd_reload "$uid" "ai.openclaw.proxy" "$HOME/Library/LaunchAgents/ai.openclaw.proxy.plist"; then
-      true
-    elif systemctl --user restart ocp-proxy 2>/dev/null; then
-      true
-    elif systemctl --user restart openclaw-proxy 2>/dev/null; then
-      true
-    else
-      echo "Service restart failed, trying kill + restart..."
-      pkill -f "server.mjs.*CLAUDE_PROXY" 2>/dev/null || pkill -f "claude-proxy/server.mjs" 2>/dev/null || true
-      sleep 1
-      local self_r script_dir
-      self_r="${BASH_SOURCE[0]}"
-      while [[ -L "$self_r" ]]; do self_r="$(readlink "$self_r")"; done
-      script_dir="$(cd "$(dirname "$self_r")" && pwd)"
-      # env -u strips test-only key-store redirection vars (A4): if the invoking shell had
-      # NODE_ENV=test + OCP_DIR_OVERRIDE exported (e.g. from a debugging session), this manual
-      # fallback would otherwise inherit them and start the daemon against a scratch/empty key
-      # store — a silent auth outage in AUTH_MODE=multi. The plist/systemd paths strip these via
-      # plist-merge's NEVER_PRESERVE; this covers the one direct-launch path OCP controls.
-      DISABLE_AUTOUPDATER=1 env -u NODE_ENV -u OCP_DIR_OVERRIDE nohup node "$script_dir/server.mjs" >> "$HOME/.ocp/logs/proxy.log" 2>&1 &
+    local self_r script_dir
+    self_r="${BASH_SOURCE[0]}"
+    while [[ -L "$self_r" ]]; do self_r="$(readlink "$self_r")"; done
+    script_dir="$(cd "$(dirname "$self_r")" && pwd)"
+
+    # Issue #224: this used to hard-code a restart cascade (dev.ocp.proxy plist -> legacy
+    # ai.openclaw.proxy plist -> `systemctl --user restart ocp-proxy` -> legacy
+    # `openclaw-proxy` -> a manual pkill+nohup fallback that didn't even keep the process
+    # under a service manager afterward) with ZERO verification of which unit actually owned
+    # the port — the exact defect class issue #215 reported and PR #221 already fixed for
+    # scripts/upgrade.mjs's own restart phases, but NOT for this bash path (both `ocp update`
+    # kinds delegate here — see #224's own analysis of _cmd_update_light/_cmd_update_restart).
+    # Rather than reimplementing cgroup/ss parsing a second time in bash, shell out to the SAME
+    # resolver PR #221 already wired into scripts/upgrade.mjs
+    # (scripts/lib/restart-unit.mjs's resolveOwningUnit()/planRestart(), via
+    # resolveRestartPlan()) through a one-shot CLI mode: `--resolve-restart` prints the
+    # resolved restart command(s) to stdout (one per line) and exits 0, or prints the
+    # actionable refusal to stderr and exits non-zero. No fallback to a guess, and no more
+    # unmanaged nohup process left behind on refusal.
+    #
+    # Scope narrowing (independent review of this change, corrected here rather than only in
+    # the PR): delegating fully to the JS resolver drops the legacy `ai.openclaw.proxy` plist /
+    # `openclaw-proxy` unit fallback this function used to try. That is NOT because PR #221
+    # already established this precedent for its own two callers — it didn't: scripts/
+    # upgrade.mjs's restart phases never had a legacy-name fallback to begin with (verified
+    # against PR #221's own diff), so this PR is the first to actually drop it. It's justified on
+    # its own terms instead: `dev.ocp.proxy` / `ocp-proxy.service` are the current names, any host
+    # still on the legacy label should already have been migrated by setup.mjs's install-
+    # autostart step (scripts/lib/install-autostart.mjs removes the legacy plist/unit on every
+    # `ocp update`/reconfigure), and on Linux the live cgroup walk is strictly BETTER than the old
+    # two-name hard-coded list regardless — it discovers whatever unit actually holds the port by
+    # reading its cgroup, not by checking it against a fixed name. Flagged as a residual item:
+    # confirm no fleet host is still running under the legacy macOS launchd label before relying
+    # on this for such a host.
+    #
+    # `|| resolve_status=$?` (not a bare assignment) is load-bearing under `set -euo pipefail`
+    # (ocp:7): a bare `var=$(cmd)` where cmd exits non-zero trips `set -e` immediately, which
+    # would abort THIS function (and everything that called it) before the refusal handling
+    # below ever runs — see the identical pattern and rationale on `doctor_json=... || true`
+    # in cmd_update. stderr is deliberately NOT captured here (no `2>&1`/`2>/dev/null`): it
+    # flows straight through to the caller in real time, so the refusal message reaches the
+    # operator even though only stdout (the resolved commands) is captured into a variable.
+    local resolve_out resolve_status=0
+    resolve_out=$(node "$script_dir/scripts/upgrade.mjs" --resolve-restart) || resolve_status=$?
+
+    if [[ $resolve_status -ne 0 ]]; then
+      echo "✗ Restart aborted (see error above)."
+      return 1
     fi
+
+    local restart_failed=0 cmd_line
+    while IFS= read -r cmd_line; do
+      [[ -z "$cmd_line" ]] && continue
+      echo "  $cmd_line"
+      # #325: bounded retry instead of one shot. See _restart_exec_retry.
+      _restart_exec_retry "$cmd_line" 3 || restart_failed=1
+    done <<< "$resolve_out"
+
+    # #325: DO NOT return here on failure. This function's previous shape returned immediately
+    # with "✗ Restart command failed." — which is true about the command and silent about the
+    # thing that matters, namely that the stop half already ran and the service may now be DOWN.
+    # The verdict about the proxy belongs to the probe below, not to a subcommand's exit status:
+    # a failing command does not prove the proxy is down (the service manager may have started it
+    # anyway) and a succeeding one does not prove it is up. So fall through and measure.
+    if [[ $restart_failed -ne 0 ]]; then
+      echo "! A restart command failed after retries — checking whether the proxy is up anyway." >&2
+    fi
+
     sleep 3
-    if curl -sf --max-time 5 "$PROXY/health" > /dev/null 2>&1; then
+    # #299: this probe is the restart's OWN verdict, and it was a bare curl with both streams
+    # discarded. A curl that could not be run reported a successful restart as "✗ Proxy not
+    # responding after restart." and returned 1 — which propagates into `_cmd_update_light`'s
+    # `restart_status` (#255) and from there into the update's overall outcome, on the recovery
+    # path, at the exact moment a wrong diagnosis costs the most. The local-fault arm returns 1
+    # as well (the caller genuinely cannot confirm the restart, so claiming success would be the
+    # opposite error), but it says which of the two happened instead of asserting the proxy is
+    # down on no evidence.
+    # `|| probe_rc=$?` for the same `set -e` reason as cmd_lan's site — see the comment there.
+    local probe_rc=0
+    _curl_probe curl -sf --max-time 5 "$PROXY/health" || probe_rc=$?
+    if [[ $probe_rc -eq 2 ]]; then
+      # #325: this cell is reachable in two different states and must not describe them alike.
+      # "Restart command ran" is FALSE when a command failed after retries, and it contradicts the
+      # `!` warning printed just above. Splitting the first line is the whole fix; the UNKNOWN
+      # verdict is unchanged, because a local curl fault is still not evidence about the proxy.
+      if [[ $restart_failed -ne 0 ]]; then
+        echo "? A restart command FAILED after retries, and this machine could not run curl to check the proxy (see errors above)."
+        echo "  The proxy's state is UNKNOWN. It may be down: the stop half of the restart already ran."
+        echo "  If it is, the start command the resolver produced for this host is:"
+        while IFS= read -r cmd_line; do
+          [[ -z "$cmd_line" ]] && continue
+          echo "    $cmd_line"
+        done <<< "$resolve_out"
+      else
+        echo "? Restart command ran, but this machine could not run curl to confirm it (see error above)."
+        echo "  The proxy's state is UNKNOWN — this is a local environment fault, not evidence the restart failed."
+      fi
+      return 1
+    fi
+    # #325: the probe and the command outcome are two independent facts, and the message has to
+    # name the combination. The old code had two cells; the missing one is the incident: a command
+    # failed AND the proxy is not answering, i.e. the service is DOWN and this command is why.
+    if [[ $probe_rc -ne 0 && $restart_failed -ne 0 ]]; then
+      echo "✗ THE PROXY IS DOWN. A restart command failed after retries and the proxy is not answering on $PROXY." >&2
+      echo "  This command stopped it and could not start it again — it is not 'the restart was declined'." >&2
+      # Deliberately not "it will stay stopped": that asserts more than one probe at +3s measured.
+      # A service that binds slowly after a PARTIALLY failed plan may still be coming up. Issue
+      # #325's recommendation to poll /health to a deadline (as update's post-flight does) is NOT
+      # implemented here and is left as follow-up; re-running the start command below is harmless
+      # if it turns out to be up.
+      echo "  As of the check just now it is not answering, and nothing will start it on its own." >&2
+      echo "" >&2
+      echo "  To bring it back, run the start command the resolver produced for this host:" >&2
+      while IFS= read -r cmd_line; do
+        [[ -z "$cmd_line" ]] && continue
+        echo "    $cmd_line" >&2
+      done <<< "$resolve_out"
+      echo "" >&2
+      echo "  If that keeps failing, \`ocp doctor\` reports which unit owns the port and why the resolver chose it." >&2
+      return 1
+    fi
+    if [[ $probe_rc -eq 0 && $restart_failed -ne 0 ]]; then
+      # Not a success message: something genuinely went wrong and the operator should know, even
+      # though the outcome is fine. Silently reporting "✓" here would train people to ignore the
+      # retry warnings that are the early signal for the DOWN case above.
+      echo "! Proxy is responding, but a restart command failed after retries (see above)."
+      echo "  The service is UP. Worth checking \`ocp doctor\` — this usually means the resolver's"
+      echo "  expected unit and the unit that actually owns the port have drifted apart."
+      ( cmd_usage ) || true
+      return 0
+    fi
+    if [[ $probe_rc -eq 0 ]]; then
       echo "✓ Proxy restarted successfully."
-      cmd_usage
+      # MEDIUM-2 (independent review round 1 on #241/PR #255): `cmd_usage` is called here purely
+      # as a nice-to-have post-restart display, but its OWN `/usage` probe does `exit 1` (not
+      # `return 1`) on failure — a real, non-hypothetical case right after a restart, before the
+      # proxy has warmed back up: `/usage` returns 502 whenever the upstream probe errors
+      # (server.mjs's jsonResponse(res, data.error ? 502 : 200, ...) for that route), and
+      # `curl -sf` treats any non-2xx as failure. Before this fix, that `exit 1` became THIS
+      # function's own return code — indistinguishable from a genuine restart failure to any
+      # caller checking cmd_restart's exit status. #241/PR #255 was the first caller to actually
+      # DO that (_cmd_update_light's restart_status), and it surfaced this exact conflation: a
+      # fully successful restart, with post-flight PASSING, reported as an overall failure
+      # because the cosmetic usage display happened to 502. A bare `cmd_usage || true` would NOT
+      # fix this — `exit` terminates the current process immediately, before a `||` on the
+      # calling line ever gets a chance to evaluate (it does not behave like a command returning
+      # nonzero). Wrapping the call in its OWN subshell does: `exit` inside a subshell only
+      # terminates that subshell, so `( cmd_usage ) || true` safely discards a display-only
+      # failure while a GENUINE restart failure (resolver refusal, restart command failure, or
+      # the health-check failure in the `else` branch below) still `return`s 1 on its own,
+      # unaffected — none of those paths ever reach this line. Same containment technique
+      # `_cmd_update_light` itself already relies on for the OUTER `( cmd_restart ) || ...` call.
+      ( cmd_usage ) || true
     else
       echo "✗ Proxy not responding after restart."
+      return 1
     fi
   fi
 }
@@ -652,8 +1149,8 @@ Tunable keys:
   timeout            Overall request timeout (ms)         [30000 - 600000]
   firstByteTimeout   Base first-byte timeout (ms)         [15000 - 300000]
   maxConcurrent      Max concurrent claude processes      [1 - 32]
-  sessionTTL         Session idle expiry (ms)             [60000 - 86400000]
-  maxPromptChars     Prompt truncation limit (chars)      [10000 - 1000000]
+  maxPromptChars     GLOBAL truncation override (chars)   [10000 - 1000000]
+                     (unset = per-model, models.json contextWindow x 3)
   tiers.opus.base    Opus first-byte timeout base (ms)    [30000 - 600000]
   tiers.opus.perChar    Opus per-char timeout (ms/char)   [0 - 0.01]
   tiers.sonnet.base  Sonnet first-byte timeout base (ms)  [30000 - 600000]
@@ -670,12 +1167,15 @@ EOF
 cmd_settings() {
   if [[ -z "${1:-}" ]]; then
     # GET — show all settings
-    curl -sf --max-time 5 "$PROXY/settings" | python3 -c "
+    local data
+    # Issue #278 (same shape as cmd_logs above, see its comment).
+    data=$(_curl_or_die "proxy unreachable" curl -sf --max-time 5 "$PROXY/settings") || return 1
+    echo "$data" | python3 -c "
 import sys, json
 d = json.loads(sys.stdin.read())
 print('OCP Settings')
 print('─────────────────────────────────────')
-for k in ('timeout','firstByteTimeout','maxConcurrent','sessionTTL','maxPromptChars'):
+for k in ('timeout','firstByteTimeout','maxConcurrent','maxPromptChars'):
     v = d.get(k, {})
     val = v.get('value', '?')
     unit = v.get('unit', '')
@@ -687,7 +1187,7 @@ print('Timeout Tiers (first-byte):')
 for tier in ('opus','sonnet','haiku'):
     info = t.get(tier, {})
     print(f'  {tier:<8} base={info.get(\"base\",\"?\"):>6}ms  perChar={info.get(\"perPromptChar\",\"?\")}')
-"
+" || _pyfail "Could not format settings" "$data"
   elif [[ "${1:-}" == "--help" || "${1:-}" == "-h" ]]; then
     cmd_settings_help
   elif [[ -z "${2:-}" ]]; then
@@ -699,9 +1199,20 @@ for tier in ('opus','sonnet','haiku'):
     local key="$1"
     local value="$2"
     local result
-    result=$(curl -s --max-time 5 -X PATCH "$PROXY/settings" \
+    # Issue #273 (found during independent review of #261/#267): a fourth `2>&1`-into-capture
+    # site, literally the shape `_curl_or_die`'s own comment describes: `result=$(curl ... 2>&1)`.
+    # Unlike a `local result=$(...)` (which masks the exit status from `set -e` -- see this file's
+    # own #261-era `_pyfail`/`cmd_restart` exit-vs-return lesson), this is a PLAIN assignment, so a
+    # curl-exec failure (127, curl missing from $PATH) used to trip `errexit` immediately -- the
+    # whole `ocp settings <key> <value>` invocation died right there, before the
+    # `if echo "$result" | python3 ...` line below was ever reached, taking the `2>&1`-captured
+    # diagnostic down with it: status=127, stdout=[], stderr=[]. Deliberately still WITHOUT `-f`
+    # here (unlike most `_curl_or_die` call sites): the server can answer with a 2xx-or-not body
+    # carrying an `errors` array for a validation failure, which the code below must still be able
+    # to read -- `-f` would make curl swallow that body on a non-2xx response.
+    result=$(_curl_or_die "proxy unreachable" curl -s --max-time 5 -X PATCH "$PROXY/settings" \
       -H "Content-Type: application/json" \
-      -d "{\"$key\": $value}" 2>&1)
+      -d "{\"$key\": $value}") || return 1
     if echo "$result" | python3 -c "import sys,json; d=json.loads(sys.stdin.read()); errs=d.get('errors',[]); exit(1 if errs else 0)" 2>/dev/null; then
       echo "✓ $key = $value"
     else
@@ -721,9 +1232,11 @@ cmd_update_help() {
 ocp update — Smart upgrade dispatcher
 
 Runs `ocp doctor` internally to choose the right path:
+  • Tree at latest, service stale:  restart-only (no git/npm changes) + post-flight verify
   • Patch bump (same minor):     light path (git pull + npm install + restart)
   • Cross-minor (e.g. v3.10→v3.14): full path with snapshot + post-flight
-  • Old version (< v3.4.0):       fresh-install (asks first; AI passes --yes)
+  • Old version (< v3.4.0):       fresh-install (execution-unverified, issue #227 --
+                                   requires --fresh-install --yes, both explicit)
 
 Usage:
   ocp update                          Smart auto-pick path
@@ -731,13 +1244,83 @@ Usage:
   ocp update --dry-run                Preview the plan, don't mutate
   ocp update --target v3.13.0         Pin a specific version
   ocp update --yes                    Skip y/N prompts (AI agents pass this)
+  ocp update --fresh-install --yes    Run the fresh-install path (see Notes -- issue #227)
   ocp update --rollback               Restore the most recent upgrade snapshot
   ocp update --rollback --list        List available snapshots
   ocp update --rollback <path>        Restore a specific snapshot
   ocp update --rollback --dry-run     Preview rollback plan
   ocp update --rollback --gc          Delete old snapshots (keep last 5, or <30 days)
   ocp update --rollback --gc --dry-run    Preview what would be deleted
+
+Notes:
+  --target IS honored on the cross-minor (full) upgrade path (issue #259):
+  it pins the checkout to the exact requested release tag instead of
+  always taking the latest.
+
+  --target is NOT honored on the light/patch-bump path (a same-minor patch
+  update, issue #241): that path always runs a plain `git pull origin main
+  --ff-only` regardless of any version requested via --target -- real
+  version-pinning there would mean a tag checkout instead of a fast-forward
+  pull, a different mechanism than this path's job (a trade-off #259 made
+  differently for the full path, where the mechanism already IS a tag
+  checkout -- see that issue for why the two paths reach different
+  answers). Passing --target on the light path prints a runtime warning
+  (accepts both `--target vX.Y.Z` and `--target=vX.Y.Z`) rather than
+  silently doing nothing unexpected.
+
+  --target REFUSES (non-zero exit, no changes made) on the noop, restart,
+  and fresh_install paths (issue #260): none of these three has ANY
+  mechanism to redirect what it does onto a specific version -- noop does
+  nothing, restart re-serves the current tree exactly as-is, and
+  fresh_install replays doctor's own fixed install steps rather than
+  checking out a tag. Which of these three paths runs is doctor's own
+  current-vs-latest decision, not something the caller chooses -- so the
+  SAME `ocp update --target vX.Y.Z` command would otherwise pin or silently
+  not, depending only on where the host happens to sit in the release
+  cycle. Re-run without --target, or once a cross-minor release makes the
+  full upgrade path available -- that is currently the ONLY path that
+  honors --target (the light/patch-bump path warns and ignores it, see
+  above). To move to an OLDER version instead, use
+  `ocp update --rollback --list` to pick a snapshot, then
+  `ocp update --rollback <path>` to restore it -- --target is NOT accepted
+  on --rollback (it restores a stored snapshot, not a requested version).
+
+  fresh_install (< v3.4.0 hosts) requires --fresh-install IN ADDITION TO
+  --yes (issue #227): this path has never been execution-verified, in CI
+  or by hand, so a routine `ocp update --yes` -- the same flag every other
+  non-interactive path already accepts -- no longer runs it. Doctor still
+  reports kind="fresh_install" and its ai_executable[] steps either way;
+  only automatic execution through `ocp update` is gated. See
+  docs/upgrading.md's "Old version (< v3.4.0)" section.
 EOF
+}
+
+# Issue #260: shared by cmd_update's kind dispatch (noop/restart refusal) AND
+# _cmd_update_light (the light path's own pre-existing --target WARNING, issue #241/#255) —
+# detects whether --target/--target=X was passed anywhere in "$@", regardless of which kind
+# ends up handling the request. Extracted out of _cmd_update_light's own inline loop (which
+# used to be the only caller) so noop/restart can reuse the identical two-token/one-token
+# detection instead of a second, potentially-drifting copy. Sets the CALLER's own
+# _TARGET_SEEN (0/1) and _TARGET_VAL globals — not a subshell/command-substitution return,
+# so the caller doesn't need to fork a process just to read a flag.
+_detect_target_flag() {
+  _TARGET_SEEN=0
+  _TARGET_VAL=""
+  local _args=("$@") _i
+  for ((_i = 0; _i < ${#_args[@]}; _i++)); do
+    case "${_args[_i]}" in
+      --target)
+        _TARGET_SEEN=1
+        _TARGET_VAL="${_args[_i+1]:-<no value given>}"
+        break
+        ;;
+      --target=*)
+        _TARGET_SEEN=1
+        _TARGET_VAL="${_args[_i]#--target=}"
+        break
+        ;;
+    esac
+  done
 }
 
 cmd_update() {
@@ -748,6 +1331,15 @@ cmd_update() {
 
   # Pass through --check fast path (existing behaviour)
   if [[ "${1:-}" == "--check" ]]; then
+    # Issue #260/#272 review round 2 (LOW, optional): --check is read-only (no mutation, no
+    # wrong end state -- it only fetches + prints status), but --target was still silently
+    # accepted and ignored here with zero signal, the last fully-silent hole in this whole
+    # chain. Reuses the same shared detector the noop/restart refusal and the light-path
+    # warning both already use.
+    _detect_target_flag "$@"
+    if [[ $_TARGET_SEEN -eq 1 ]]; then
+      echo "  ⚠ --target $_TARGET_VAL has no effect on --check -- --check is read-only (fetch + report only) and never pins anything. Run \`ocp update --target $_TARGET_VAL\` (without --check) to actually apply it." >&2
+    fi
     cd "$script_dir"
     git fetch origin main --quiet 2>/dev/null || true
     local local_ver remote_ver
@@ -775,16 +1367,125 @@ cmd_update() {
   fi
 
   # Doctor-driven path selection
-  local kind
-  kind=$(node "$script_dir/scripts/doctor.mjs" --json 2>/dev/null | python3 -c "import sys,json; print(json.load(sys.stdin)['next_action']['kind'])" 2>/dev/null || echo "unknown")
+  local doctor_json kind
+  # `|| true` is load-bearing, not decorative: doctor.mjs:374 does
+  # `process.exit(fail_count === 0 ? 0 : 1)` — ANY fail check (fix_service, fix_oauth,
+  # fresh_install) makes it exit 1. `ocp:7` runs under `set -euo pipefail`, so a bare
+  # `var=$(cmd)` assignment where cmd exits non-zero trips `set -e` immediately, killing
+  # `cmd_update` with ZERO output — exactly on the hosts that need it most (proxy down, token
+  # expired, pre-v3.4.0). `|| true` keeps the captured stdout (command substitution captures
+  # it regardless of exit code) while telling `set -e` this assignment's own exit status is
+  # fine to ignore. Splitting this out of the old single-pipeline form also incidentally fixes
+  # a pre-existing bug: piping node directly into python inside one `... || echo "unknown"`
+  # meant `pipefail` + the `||` fallback could BOTH fire on a doctor exit 1, concatenating
+  # python's real output with the literal string "unknown" (`kind` became a two-line
+  # "fix_service\nunknown", matching no case pattern and falling through to `*)`).
+  doctor_json=$(node "$script_dir/scripts/doctor.mjs" --json 2>/dev/null) || true
+  kind=$(echo "$doctor_json" | python3 -c "import sys,json; print(json.load(sys.stdin)['next_action']['kind'])" 2>/dev/null || echo "unknown")
+
+  # Issue #214 review finding: this function used to extract ONLY `kind` from the doctor JSON
+  # and threw the rest away (stdout piped straight into python, stderr to /dev/null) — so
+  # doctor's WARN-level checks (e.g. "tree at X, service serving Y — restarting") never reached
+  # the person running `ocp update`, even though doctor.mjs computed the exact message #214
+  # asked for. Surface any WARN check here, generically, before dispatching on kind.
+  #
+  # #230 review finding (MED-5 recurrence): this filter was WARN-only, so doctor.mjs's
+  # multi_unit_boot_race INFO line (pushed when the boot-race check ran but couldn't reach a
+  # verdict — e.g. `sudo ocp update` on a host whose OCP is a system unit, where sudo's
+  # env_reset strips XDG_RUNTIME_DIR/DBUS_SESSION_BUS_ADDRESS and breaks `systemctl --user`)
+  # was visible on `ocp doctor` (which prints every check regardless of level) but silently
+  # absent from `ocp update` — the exact #214 discarded-check defect recurring one level up.
+  # INFO gets its own glyph (not reused WARN styling) so the two severities stay visually
+  # distinct to the operator.
+  #
+  # #230 review round 4 (LOW-2): under `set -euo pipefail` (see top of this file), a non-zero
+  # exit from this python pipeline kills `cmd_update` immediately, and `2>/dev/null` hides why.
+  # Verified directly: `env -i LC_ALL=C PYTHONUTF8=0 bash` on the pre-fix block exits 1 (a
+  # UnicodeEncodeError trying to print "⚠"/"ℹ" under the C locale's ASCII-only stdout encoding),
+  # silently aborting the whole update before it even reaches the kind dispatch below. Pre-
+  # existing since #214 (the WARN-only version had the same exposure), but this PR's own INFO
+  # addition makes the block fire far more often — it used to print nothing on most healthy
+  # hosts. sys.stdout.reconfigure(errors="replace") makes stdout tolerant of an unencodable
+  # glyph (degrades to "?" instead of raising) without changing 2>/dev/null's existing behavior
+  # for any OTHER failure mode. Verified fixed under the same env -i reproduction.
+  # Issue #236: the block's own comment above states the general hazard correctly (a non-zero
+  # exit from this pipeline kills `cmd_update` immediately under `set -euo pipefail`, and
+  # `2>/dev/null` hides why) and then fixed exactly ONE instance of it — an unencodable-glyph
+  # UnicodeEncodeError under a C-locale stdout. A host with no `python3` on PATH at all hits the
+  # SAME `set -e` exposure a different way: bash's own command-not-found is exit 127, printing
+  # NOTHING (this block's stdout carries the WARN/INFO lines; nothing has been emitted yet), and
+  # `cmd_update` dies right here — before ever reaching the `case "$kind" in` dispatch below, on
+  # a perfectly healthy host (kind=noop). Verified: `env -i PATH=/nonexistent-marker bash` on the
+  # pre-fix block exits 127 with empty output. `|| true` (matching `doctor_json=... || true` a
+  # few lines above, the fix for the identical exposure on the PRECEDING python3 call) makes this
+  # block's own failure — for ANY reason: command-not-found, a stdin JSON error the inner
+  # try/except doesn't already swallow, a future exit code this comment didn't anticipate —
+  # non-fatal to `cmd_update`, same as its sibling.
+  if [[ -n "$doctor_json" ]]; then
+    echo "$doctor_json" | python3 -c "
+import sys, json
+sys.stdout.reconfigure(errors=\"replace\")
+try:
+    d = json.load(sys.stdin)
+except Exception:
+    sys.exit(0)
+for c in d.get('checks', []):
+    level = c.get('level')
+    if level == 'WARN':
+        print(f\"⚠ {c.get('message', '')}\")
+    elif level == 'INFO':
+        print(f\"ℹ {c.get('message', '')}\")
+" 2>/dev/null || true
+  fi
+
+  # Issue #260: --target is a PIN ("do not put me on anything else"), not a preference. Before
+  # #260, noop/restart accepted --target and dropped it with NO signal at all -- exit 0 having
+  # done something other than what was asked, the exact "reported success while the wrong thing
+  # happened" shape #214/#241 both record. `doctor` -- not the caller -- picks which kind runs
+  # (a current-vs-latest comparison), so the SAME `ocp update --target vX.Y.Z` command pins or
+  # silently doesn't depending on where the host happens to sit in the release cycle. Refuse
+  # (non-zero, naming what was asked and what the path can actually do) rather than warn: a
+  # refusal costs one re-run without the flag and changes no state; silently proceeding --
+  # including proceeding to do NOTHING -- costs a version state the caller believes is pinned.
+  # Deliberately checked BEFORE the kind-specific bodies below, not inside them: neither noop's
+  # early return nor _cmd_update_restart has any mechanism that could honor a pin regardless.
+  #
+  # fresh_install is NOT handled here even though it also cannot honor a pin (its own
+  # ai_executable[] steps are a fixed, unparameterized script) -- unlike noop/restart, that kind
+  # already unconditionally `exec`s to `scripts/upgrade.mjs "$@"` below (same arm as "upgrade",
+  # which DOES honor --target per #259), so its own doctor re-resolution and opts.target handling
+  # happen at that Node layer instead; see runUpgrade()'s own target-vs-kind guard.
+  #
+  # The light/patch-bump path ("update" kind, issue #241/#255) is UNCHANGED here -- it already
+  # prints a --target warning to stderr rather than staying silent, and reopening warn-vs-refuse
+  # for that specific, already-reviewed, already-shipped decision is out of this issue's own
+  # stated scope (see this PR's own description for the full reasoning either way).
+  if [[ "$kind" == "noop" || "$kind" == "restart" ]]; then
+    _detect_target_flag "$@"
+    if [[ $_TARGET_SEEN -eq 1 ]]; then
+      case "$kind" in
+        noop)
+          echo "✗ --target $_TARGET_VAL was requested, but doctor reports the tree is already at the latest release -- there is nothing to check out, and the noop path makes no git or service changes at all. The pin cannot be honored because this path has no mechanism to honor ANY version request, pinned or not." >&2
+          ;;
+        restart)
+          echo "✗ --target $_TARGET_VAL was requested, but doctor reports the tree already matches the latest release and only the RUNNING SERVICE is stale -- this path restarts the current tree as-is and never runs git, so it cannot check out a different tag." >&2
+          ;;
+      esac
+      echo "  Run \`ocp update\` again once a cross-minor release makes the full upgrade path available -- that is currently the ONLY path that honors --target (the light/patch-bump path warns and ignores it). To move to an OLDER version instead, run \`ocp update --rollback --list\` to pick a snapshot, then \`ocp update --rollback <path>\` to restore it -- --target is NOT accepted on --rollback. Or omit --target to accept this path's own outcome." >&2
+      return 1
+    fi
+  fi
 
   case "$kind" in
     noop)
       echo "Already at latest. Nothing to do."
       return 0
       ;;
+    restart)
+      _cmd_update_restart "$script_dir" "$@"
+      ;;
     update)
-      _cmd_update_light "$script_dir"
+      _cmd_update_light "$script_dir" "$@"
       ;;
     upgrade|fresh_install)
       exec node "$script_dir/scripts/upgrade.mjs" "$@"
@@ -803,11 +1504,56 @@ cmd_update() {
 
 # Existing light-path body extracted into a helper so cmd_update can call it conditionally.
 _cmd_update_light() {
-  local script_dir="$1"
+  local script_dir="$1"; shift
   echo "Updating OCP (light path)..."
   cd "$script_dir"
-  local old_ver new_ver
+  local old_ver new_ver arg
   old_ver=$(python3 -c "import json; print(json.load(open('package.json'))['version'])" 2>/dev/null || echo "?")
+
+  # Issue #241 (deferred from #235's own review, kept to the minimum reviewable unit at the
+  # time): "$@" reaches this function (per #235's own fix) but --target was silently ignored —
+  # the light path always does a plain `git pull origin main --ff-only` regardless of any
+  # requested version. Real version-pinning here would mean switching from a fast-forward pull
+  # to a tag checkout (fetch tags, `git checkout vX.Y.Z`, and deciding what happens to
+  # --ff-only's protections) — a different mechanism, not a one-line addition, and its own design
+  # decision deliberately left for a future PR (see #241's own scope note; #259 made this exact
+  # trade-off differently for the full/cross-minor path — see cmd_update_help's own Notes: below).
+  # What IS this PR's job: stop letting that no-op be SILENT. A user passing --target here should
+  # not reasonably conclude it pinned anything just because nothing errored — this prints a
+  # runtime warning (cmd_update_help documents the same caveat) instead.
+  #
+  # LOW-6 (independent review round 1): both `--target vX.Y.Z` (two argv tokens) AND
+  # `--target=vX.Y.Z` (one token) are real, commonly-typed CLI shapes for the SAME flag — the
+  # equals form is exactly the silently-ignored pin this fix exists to eliminate, and the
+  # original version of this guard only matched the two-token form. `case` on each token catches
+  # both without a second pass. The warning itself now goes to stderr, not stdout: in piped fleet
+  # automation (`ocp update --target vX | some-log-parser`), a stdout warning would be silently
+  # read as data by whatever consumes the pipe; stderr is where a human-facing advisory belongs.
+  #
+  # Issue #260: this detection loop is now `_detect_target_flag` (shared with cmd_update's own
+  # noop/restart refusal, which needed the identical two-token/one-token detection) rather than
+  # a second, potentially-drifting copy. Behavior here is UNCHANGED from #255 -- still a WARNING,
+  # not a refusal; see this PR's own description for why that decision was left as-is.
+  _detect_target_flag "$@"
+  if [[ $_TARGET_SEEN -eq 1 ]]; then
+    echo "  ⚠ --target $_TARGET_VAL is not honored on the light/patch-bump path — it always pulls the latest origin/main regardless. Run \`ocp update --help\` for details." >&2
+  fi
+
+  # Honor --dry-run BEFORE any mutation (issue #235). This arm used to be called with NO
+  # forwarding at all — `cmd_update`'s `update)` case did `_cmd_update_light "$script_dir"`,
+  # dropping every flag including --dry-run — so `ocp update --dry-run` on the single most
+  # common upgrade path (an ordinary same-minor patch bump) silently ran a real `git pull` and a
+  # real restart despite ocp:732's documented "Preview the plan, don't mutate" contract.
+  # _cmd_update_restart (added by #217, for the sibling "restart" kind) already got this right;
+  # mirrors its --dry-run loop verbatim rather than inventing a second shape for the same flag.
+  for arg in "$@"; do
+    if [[ "$arg" == "--dry-run" ]]; then
+      echo "[dry-run] would pull latest from origin/main, install deps, and restart the proxy."
+      echo "[dry-run] currently v$old_ver; no git/npm/restart operations performed."
+      return 0
+    fi
+  done
+
   echo "  Pulling latest from GitHub..."
   if ! git pull origin main --ff-only 2>&1 | sed 's/^/    /'; then
     echo "  ✗ Git pull failed. Resolve conflicts manually in: $script_dir"
@@ -836,7 +1582,118 @@ _cmd_update_light() {
   fi
 
   echo "  Restarting proxy..."
-  cmd_restart > /dev/null 2>&1
+  # Issue #224: this used to be `cmd_restart > /dev/null 2>&1`, discarding ALL of cmd_restart's
+  # output — including its own refusal/failure messages, which are exactly what #224 asks to
+  # make loud rather than invisible on the single most common update path. `( cmd_restart ) ||
+  # restart_status=$?` (a subshell, not a bare call) contains cmd_restart's own `exit`-on-failure
+  # hazard inside cmd_usage's success path (calling `exit`, not `return`, if its own `/usage`
+  # probe fails — see cmd_restart's own comment block) the same way `_cmd_update_restart`'s `(
+  # cmd_restart ) || true` already does for the sibling "restart" kind, but CAPTURES the real
+  # exit status instead of discarding it: #224 already made cmd_restart's own refusal exit
+  # non-zero and surface its message, and that signal needs to survive into this function's own
+  # exit code below, not be silently absorbed the way a bare `|| true` would.
+  local restart_status=0
+  ( cmd_restart ) || restart_status=$?
+
+  # Issue #241: this is the fix for the actual incident. The light/patch-bump path — the single
+  # most common `ocp update` invocation — used to end at cmd_restart's own return, with NO
+  # verification that the RUNNING SERVICE actually ended up serving the version the tree just
+  # landed on. cmd_restart's own success criterion (see its own body) is just "does /health
+  # respond" — it does not check the reported version at all, so a stale process that kept the
+  # port (an orphaned nohup fallback from a prior half-completed update, or a restart command
+  # that silently no-op'd) can report "✓ Proxy restarted successfully." while still serving old
+  # code. That is issue #214's original complaint ("reports success while serving old code"),
+  # and the exact incident #241 records: the tree lands on the new version, the running process
+  # stays on the old one, and a RETRY short-circuits at doctor's kind=noop check ("Already at
+  # latest. Nothing to do.", exit 0) without ever restarting — only `curl $PROXY/health` told the
+  # truth. `_cmd_update_restart` (#217) already closed this exact gap for the sibling "restart"
+  # kind via `node scripts/upgrade.mjs --post-flight-only`, which reuses postFlightOk() (compares
+  # /health's reported version against the target, not just its serving verdict) instead of a second
+  # hand-rolled check — wiring the light path up the same way is what this block does. `new_ver`
+  # (re-read from package.json AFTER the git pull above, whether or not it changed) is the
+  # correct verification target: it reflects whatever version the tree actually landed on.
+  # MEDIUM-1 (independent review round 1): `new_ver` degrades to the literal string "?" (line
+  # ~975, pre-existing `2>/dev/null || echo "?"`) whenever THIS python3 read fails for any reason
+  # — including on the very python3-less/broken hosts issue #242 (PR #252) exists for. Driving
+  # `postFlightOk` directly shows why that is fatal here specifically: `want = String("v?" ||
+  # "").replace(/^v/, "")` strips the leading "v" and is left with the non-empty string "?", so
+  # `!want` is false and the predicate demands `body.version === "?"` — never true for any real
+  # server. `postFlightOk`'s own doc comment says an empty/unknown target should degrade to the
+  # auth-only check "rather than blocking an otherwise-good upgrade"; "v?" defeats exactly that
+  # intent because it is NOT empty. Passing an empty string instead is not an option either: the
+  # `--post-flight-only` CLI entrypoint (scripts/upgrade.mjs) deliberately fails closed on a
+  # falsy target ("Fail CLOSED on a missing/malformed target" — see its own comment) specifically
+  # to catch an accidentally-omitted flag, and relaxing that guard for a legitimate "unknown"
+  # case is a separate, more invasive design decision than this fix warrants. So: skip the
+  # strict version check entirely when we genuinely cannot determine what to check FOR, and say
+  # so explicitly rather than either (a) blocking a real success behind a check that can never
+  # pass, or (b) silently claiming a verified success that was never actually verified.
+  local postflight_status=0
+  if [[ "$new_ver" == "?" ]]; then
+    echo "  ⚠ Could not determine the installed version (python3 unavailable or broken — see issue #242) — skipping strict post-flight version verification. Run \`ocp doctor\` or \`curl \$PROXY/health\` to confirm the restart actually landed." >&2
+  else
+    echo "  Verifying restart..."
+    node "$script_dir/scripts/upgrade.mjs" --post-flight-only "v$new_ver" || postflight_status=$?
+  fi
+
+  # Exit-code contract (deliberately decided here, per #235's own deferral of this exact
+  # question): a post-flight failure now makes this function — and therefore `ocp update` on
+  # this path — return non-zero, matching `_cmd_update_restart`'s own "print + return 1" pattern
+  # rather than the old implicit-success-regardless-of-outcome behavior. Checked as a combined
+  # condition (either signal failing is a failure) rather than only the post-flight result alone,
+  # so a resolver refusal that cmd_restart already reported (restart_status non-zero) is never
+  # silently overridden into success by a post-flight probe that happens to answer anyway (e.g.
+  # a DIFFERENT, unrelated process already serving the right version on the same port).
+  if [[ $restart_status -ne 0 || $postflight_status -ne 0 ]]; then
+    echo "  Run \`ocp doctor\` or \`curl \$PROXY/health\` to inspect further."
+    return 1
+  fi
+  return 0
+}
+
+# Issue #214: tree is already at latest, but the RUNNING SERVICE is stale — a previous update
+# half-completed (tree checked out to the new tag, then a later phase failed before the
+# restart ran). This path does NOT touch git. `_cmd_update_light`'s `git pull origin main
+# --ff-only` is NOT safe to reuse here: doctor's "tree == latest" is a VERSION-STRING
+# comparison against origin/main's package.json, not a commit comparison, so it can hold true
+# while origin/main HEAD has merged-but-unreleased commits ahead of the release tag. Pulling
+# in that state would fast-forward a production host off its release tag onto unreleased main
+# (PR #217 review, HIGH-2). This just restarts the already-correct tree and verifies it landed.
+_cmd_update_restart() {
+  local script_dir="$1"; shift
+  local target
+  target=$(python3 -c "import json; print(json.load(open('$script_dir/package.json'))['version'])" 2>/dev/null || echo "?")
+
+  # Honor --dry-run (PR #217 review, HIGH-1: the "update" reuse this replaced silently dropped
+  # every flag here, so `ocp update --dry-run` on a stale host skipped straight to a real
+  # restart despite the documented "preview the plan, don't mutate" contract).
+  local arg
+  for arg in "$@"; do
+    if [[ "$arg" == "--dry-run" ]]; then
+      echo "[dry-run] would restart the proxy and verify /health reports v$target."
+      echo "[dry-run] no git/npm operations — the tree is already at v$target."
+      return 0
+    fi
+  done
+
+  echo "Tree is already at v$target; the running service is stale — restarting (no git changes)..."
+  # Subshell + `|| true`, not a bare call (PR #217 review, MED-1): cmd_restart's success path
+  # ends by calling cmd_usage, and cmd_usage does `data=$(curl ... "$PROXY/usage") || { echo
+  # ...; exit 1; }` — a real `exit`, not a `return`. `exit` terminates the WHOLE shell process
+  # immediately; a bare `cmd_restart || true` at this call site would never even get a chance
+  # to run, because the process is already gone by the time `exit` would "return" here. Wrapping
+  # in `( ... )` contains that exit to the subshell — the restart itself still happens for real
+  # (all its side effects are external commands), but a slow/unreachable /usage call (e.g. right
+  # after a restart, before the proxy has warmed back up) can no longer take down post-flight
+  # verification with it, which is the one guarantee this whole path exists to provide.
+  ( cmd_restart ) || true
+  echo "  Verifying restart..."
+  if node "$script_dir/scripts/upgrade.mjs" --post-flight-only "v$target"; then
+    return 0
+  else
+    echo "  Run \`ocp doctor\` or \`curl \$PROXY/health\` to inspect further."
+    return 1
+  fi
 }
 
 cmd_doctor_help() {
@@ -877,8 +1734,6 @@ Commands:
   settings           View or update tunable settings
   logs [N] [level]   Recent logs (default: 20, error)
   models             Available models
-  sessions           Active sessions
-  clear              Clear all sessions
   keys               Manage API keys (add/list/revoke)
   lan                LAN mode setup guide
   connect <ip>       Connect to a remote OCP (sets env vars in rc file)
@@ -922,8 +1777,6 @@ case "$subcmd" in
   settings) cmd_settings "${1:-}" "${2:-}" ;;
   logs)     cmd_logs "${1:-20}" "${2:-error}" ;;
   models)   cmd_models ;;
-  sessions) cmd_sessions ;;
-  clear)    cmd_clear ;;
   keys)     cmd_keys "${1:-}" "${2:-}" ;;
   lan)      cmd_lan ;;
   connect)  cmd_connect "$@" ;;

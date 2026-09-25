@@ -40,7 +40,7 @@ There are several Claude proxy projects. OCP picks a specific lane: **align tigh
 - **Response cache with per-key isolation + singleflight** (v3.13.0). Optional SHA-256 prompt cache, isolated per API key (cross-user pollution is impossible by hash construction, not by application logic), with stampede protection on concurrent identical prompts. Off by default. ([PR #65](https://github.com/dtzp555-max/ocp/pull/65), [PR #66](https://github.com/dtzp555-max/ocp/pull/66))
 - **Per-key request quotas** (v3.8.0). Daily / weekly / monthly limits per key — set a kid's iPad to 20/day, a partner's laptop to 100/week. ([PR #18](https://github.com/dtzp555-max/ocp/pull/18))
 - **SSE heartbeat for long reasoning** ([v3.12.0](https://github.com/dtzp555-max/ocp/releases/tag/v3.12.0), opt-in). If you've ever watched your IDE die at the 60s idle mark during a long Claude tool-use pause — that's nginx/Cloudflare default behavior. OCP emits an SSE comment frame to keep the connection alive without polluting the response. ([PR #49](https://github.com/dtzp555-max/ocp/pull/49))
-- **`cli.js` alignment + CI guardrail.** LLM-assisted code drifts easily — it's tempting to invent plausible-looking endpoints that `cli.js` doesn't actually use. [`ALIGNMENT.md`](./ALIGNMENT.md) is binding: every endpoint OCP exposes must cite a `cli.js` line. The [`alignment.yml`](./.github/workflows/alignment.yml) CI workflow blocks PRs that introduce known-hallucinated tokens. The payoff is boring: your setup keeps working when `cli.js` ships its next minor.
+- **`cli.js` alignment + CI guardrail.** LLM-assisted code drifts easily — it's tempting to invent plausible-looking endpoints that `cli.js` doesn't actually use. [`ALIGNMENT.md`](./ALIGNMENT.md) is binding: every endpoint OCP forwards from `cli.js` (Class A) must cite a `cli.js` line. OCP's own compatibility surface — the OpenAI-compatible and administrative endpoints, which have no `cli.js` analogue — is Class B: it cites OpenAI's published specification (the OpenAI-compatible endpoints) or its authorizing ADR (the administrative ones), under the same anti-invention discipline ([ADR 0006](./docs/adr/0006-openai-shim-scope.md)). The [`alignment.yml`](./.github/workflows/alignment.yml) CI workflow blocks PRs that introduce known-hallucinated tokens. The payoff is boring: your setup keeps working when `cli.js` ships its next minor.
 - **`models.json` single source of truth** (v3.11.0). Adding a model is one file edit; both `/v1/models` and the OpenClaw bootstrap derive from it. ([PR #30](https://github.com/dtzp555-max/ocp/pull/30))
 - **Drives the official CLI as-is, no binary patching.** OCP spawns the official `claude` CLI (or hosts it in an interactive tmux pane for TUI mode) — it does not extract OAuth tokens from memory, patch the binary, or invent protocol extensions. Traffic therefore looks like genuine Claude Code to Anthropic's classifiers (`cc_entrypoint=cli`). See `ALIGNMENT.md` for why this constraint is load-bearing.
 
@@ -96,7 +96,7 @@ The simplest path: ask your AI.
 
 The AI will run `git clone`, `npm install`, `node setup.mjs`, and tell you when to OAuth.
 
-**Prerequisites:** macOS or Linux (Windows is not supported), Node.js 22.5+ (Node 23+ recommended), `git`, and the [Claude CLI](https://docs.anthropic.com/en/docs/claude-cli), authenticated:
+**Prerequisites:** macOS or Linux (Windows is not supported), Node.js 22.13+ or 23.4+ (Node 24+ is what CI and the reference fleet run), `git`, and the [Claude CLI](https://docs.anthropic.com/en/docs/claude-cli) — new enough to have `--system-prompt-file`, which OCP passes on every spawn since v3.32.0. There is still no *version* floor — no minimum has been established, so this statement is deliberately version-free — but since [#455](https://github.com/dtzp555-max/ocp/issues/455) OCP **checks the capability at boot** and refuses to start if your CLI rejects a flag it passes, so you will find out at startup rather than on your first request — authenticated:
 
 ```bash
 npm install -g @anthropic-ai/claude-code
@@ -113,11 +113,11 @@ node setup.mjs
 
 `setup.mjs` verifies the Claude CLI, starts the proxy on port 3456, and installs auto-start (launchd on macOS, systemd on Linux). The `ocp` CLI lands at `~/ocp/ocp` — symlink it onto your PATH (`sudo ln -sf ~/ocp/ocp /usr/local/bin/ocp`, or `ln -sf ~/ocp/ocp ~/.local/bin/ocp`) or alias it (`alias ocp=~/ocp/ocp`); the rest of the docs assume `ocp` is on your PATH.
 
-**Verify** — should list 6 models:
+**Verify** — should list exactly the ids in [`models.json`](./models.json) (a count written here would go stale with every model added):
 
 ```bash
 curl http://127.0.0.1:3456/v1/models
-# claude-opus-4-8, claude-opus-4-7, claude-opus-4-6, claude-sonnet-5, claude-sonnet-4-6, claude-haiku-4-5-20251001
+# claude-opus-5-5, claude-opus-5, claude-opus-4-8, claude-opus-4-7, claude-opus-4-6, claude-sonnet-5, claude-sonnet-4-6, claude-haiku-4-5-20251001
 ```
 
 **Connect one IDE** — point any OpenAI-compatible tool at the proxy, then reload your shell and start a tool (Cline / Continue / Cursor / OpenCode):
@@ -157,26 +157,44 @@ OCP translates OpenAI-compatible `/v1/chat/completions` requests into `claude --
 
 ### Client-tools boundary
 
-OCP is a **text-prompt bridge** to the official `claude` CLI. It does **not** pass through OpenAI `tools`/`functions` payloads or Anthropic `tool_use` blocks to the client. Clients (Cline, Cursor, OpenClaw, etc.) pointed at OCP receive **assistant TEXT only** — they never get `tool_calls` to execute locally.
+**OCP passes a client's OpenAI `tools` through to the model and returns its `tool_calls` (ADR 0022, v3.34.0).** A request that declares `tools` is served by its own path: the spawn is given exactly those tools through an MCP bridge, and when the model chooses one the response carries `choices[0].message.tool_calls` — `function.arguments` as a JSON **string**, per the spec — with `finish_reason: "tool_calls"`. The client runs the tool and sends the whole history back, including its `tool` message; OCP renders that history as text into the next spawn's prompt and the model answers or calls again. Every request is still one short-lived child; nothing is held across requests.
 
-Any tool use happens server-side, under the `--allowedTools` set configured on the OCP host. In default mode (no `CLAUDE_NO_CONTEXT`), the `claude` CLI's own built-in tools are available to the model; in TUI mode, the operator controls the tool surface via `OCP_TUI_FULL_TOOLS`. Either way, the tools run under the operator's credentials on the server, and the client sees only the final text output. Note that on the `-p` path OCP prepends a system-prompt wrapper telling the model it has **no** local access (right for a shared gateway) — a single-user loopback instance whose model *should* use its tools can flip this with `OCP_LOCAL_TOOLS=1` (see Environment Variables).
+| Request | OCP |
+|---|---|
+| `tools` with no `tool_choice`, or `tool_choice` `"auto"` | **bridged** — the model holds exactly the declared tools (built-ins emptied); a call comes back as `tool_calls`, `finish_reason: "tool_calls"`; text comes back as before |
+| `tool_choice` `"none"` | **served on the plain path** — the spec says the model will not call a tool, and text is the mandated outcome; not counted as dropped |
+| `tool_choice` `"required"`, `{"type":"function"}`, `{"type":"custom"}`, or `allowed_tools` `mode: "required"` | **`400`** — the CLI cannot be forced, and a forced call the model does not make would be a silently wrong answer (ADR 0013's analysis, still in force) |
+| legacy `functions` / `function_call` | `functions` is **dropped and counted** (reason `legacy_functions_shape`); `function_call: {"name": …}` is **`400`** |
+| `tools` together with `response_format`, or on the **TUI lane** | **dropped and counted**, reason logged — see the boundary below |
 
-**Client-local tool execution is not supported by design.** Supporting it would require bypassing the `claude` CLI to call the raw Anthropic API directly — that is a different product, and is out of scope per `ALIGNMENT.md` (every OCP endpoint must correspond to something `cli.js` actually does).
+Every drop increments `/health`'s `stats.toolRequestsDropped` and logs `openai_tools_dropped` with a `reason`; every bridged call increments `stats.toolCallsEmitted`. With `OCP_TOOL_CALLING=0` (see § Environment Variables) every declared tool is dropped and counted, which is the pre-3.34.0 behaviour.
+
+**One limit worth knowing before pointing an agent at OCP.** A request that declares `tools` and asks for `stream: true` receives its response as SSE **once the turn completes**, not token by token.
+
+**Images and tools work together** as of #477. They did not before: the multimodal spawn path did not render tool turns, so a vision agent was measured — with a real model — to re-call its tool indefinitely, and such requests were refused onto the plain path. That path now renders the same call/result/continuation text the text path does. Verified with a real model: fed its own tool result back with the image still in the history, the model answers from the result (no re-call) **and** describes the image.
+
+The tools the bridge grants run on the **client**, so this works in every auth mode, including `AUTH_MODE=multi`: a guest calling its own tool touches nothing on the OCP host. What the model can do on the host itself is a separate question, governed by `--allowedTools` and `OCP_LOCAL_TOOLS` below — and when a request declares client tools, the host-side built-ins are emptied for that spawn so there is exactly one way to do each thing.
 
 **What this means for choosing OCP (workload fit).** LAN/multi-device OCP is built for **chat-class** workloads — Q&A, translation, scripting against the API, chat frontends, home-automation backends — where text in/text out is the whole job. It is **not** the right tool for a coding agent running on a *client* machine that needs the AI to read and edit *that machine's* files: tools execute on the OCP host, so the model can never touch the client's filesystem. For that workload, run `claude` (or a local OCP) directly on the machine where the code lives.
 
 ## Available Models
 
-| Model ID | Notes |
-|----------|-------|
-| `claude-opus-4-8` | Most capable (default for `opus` alias) |
-| `claude-opus-4-7` | Previous Opus, retained for pinning |
-| `claude-opus-4-6` | Older Opus, retained for pinning |
-| `claude-sonnet-5` | Latest Sonnet (default for `sonnet` alias) |
-| `claude-sonnet-4-6` | Previous Sonnet, retained for pinning |
-| `claude-haiku-4-5-20251001` | Fastest, lightweight (default for `haiku` alias) |
+| Model ID | Context window | Notes |
+|----------|---------------:|-------|
+| `claude-opus-5-5` | 1M | Most capable (default for `opus` alias) |
+| `claude-opus-5` | 1M | Previous Opus, retained for pinning |
+| `claude-opus-4-8` | 1M | Older Opus, retained for pinning |
+| `claude-opus-4-7` | 1M | Older Opus, retained for pinning |
+| `claude-opus-4-6` | 200k | Older Opus, retained for pinning |
+| `claude-sonnet-5` | 1M | Latest Sonnet (default for `sonnet` alias) |
+| `claude-sonnet-4-6` | 200k | Previous Sonnet, retained for pinning |
+| `claude-haiku-4-5-20251001` | 200k | Fastest, lightweight (default for `haiku` alias) |
 
-The canonical list lives in [`models.json`](./models.json) — the single source of truth as of v3.11.0. Both `server.mjs` (the `/v1/models` endpoint) and `setup.mjs` (the OpenClaw registration) derive from it. Adding a new model is now a one-file edit:
+Context windows match the Claude Code CLI registry. Each model's prompt truncation ceiling is
+derived from its own window (`contextWindow × 3` chars) — see [ADR 0011](docs/adr/0011-per-model-prompt-char-budget.md)
+and `CLAUDE_MAX_PROMPT_CHARS` in [Environment Variables](#environment-variables).
+
+The canonical list lives in [`models.json`](./models.json) — the single source of truth as of v3.11.0, validated in CI against [`models.schema.json`](./models.schema.json). Both `server.mjs` (the `/v1/models` endpoint) and `setup.mjs` (the OpenClaw registration) derive from it. Adding a new model is now a one-file edit:
 
 ```bash
 # 1. Edit models.json — add an entry
@@ -193,19 +211,65 @@ The canonical list lives in [`models.json`](./models.json) — the single source
 |----------|--------|-------------|
 | `/v1/models` | GET | List available models |
 | `/v1/chat/completions` | POST | Chat completion (streaming + non-streaming) |
-| `/health` | GET | Comprehensive health check (includes a `tui` block for TUI-mode drift/concurrency monitoring) |
+| `/health` | GET | Comprehensive health check (includes a `tui` block for TUI-mode drift/concurrency monitoring, an `auth` block — see § "What `auth.ok` means" — and `instanceName` — see § "Running more than one instance on a host") |
 | `/usage` | GET | Plan usage limits + per-model stats |
 | `/status` | GET | Combined overview (usage + health) |
 | `/settings` | GET/PATCH | View or update settings at runtime |
 | `/logs` | GET | Recent log entries (`?n=20&level=error`) |
-| `/sessions` | GET/DELETE | List or clear active sessions |
 | `/dashboard` | GET | Web dashboard (always public) |
-| `/api/keys` | GET/POST | List or create API keys (admin only) |
+| `/api/keys` | GET/POST | List or create API keys (admin only). `POST` body must be a JSON object — `{}` auto-names, `{"name":"…"}` names; anything else is `400` ([ADR 0017](./docs/adr/0017-api-keys-request-shape.md)) |
 | `/api/keys/:id` | DELETE | Revoke an API key (admin only) |
 | `/api/keys/:id/quota` | GET/PATCH | View or set per-key quota (admin only) |
 | `/api/usage` | GET | Per-key usage stats (`?since=&until=&hours=&limit=`); returns self only by default — pass `?all=true` (admin only) for all-keys data |
 | `/cache/stats` | GET | Cache statistics (admin only) |
 | `/cache` | DELETE | Clear response cache (admin only) |
+
+### Fields OCP accepts and does not act on
+
+Sending one of these is **not an error** and never will be — a client that sets `temperature: 0` out of habit still gets an answer. But OCP does not honour them, and since 3.37.0 it says so: each such request increments `/health`'s **`stats.unhonouredFieldRequests`** and logs `openai_fields_not_honoured` at `info` with the field names.
+
+| field | what happens |
+|---|---|
+| `n` (≠ 1) | one choice is returned |
+| `logprobs`, `top_logprobs` | no `logprobs` in the response |
+| `seed`, `stop`, `presence_penalty`, `frequency_penalty`, `logit_bias`, `max_completion_tokens` | no effect |
+| `temperature`, `top_p`, `max_tokens` | **no effect on generation** — they are read only as cache-key material, so they partition the response cache. Reported separately as `cacheKeyOnly`. The OpenAI defaults (`temperature: 1`, `top_p: 1`, penalties `0`, `logit_bias: {}`) are **not** reported: a client sending them gets default behaviour it cannot tell apart from what it asked for |
+| `parallel_tool_calls: false` | calls are not serialised (`true` **is** honoured — see § tool calling) |
+| `reasoning_effort` `none` / `minimal` / a non-OpenAI value, or **any** value on the TUI lane | no `--effort` flag; the CLI uses its default (see below) |
+
+### `reasoning_effort`
+
+OpenAI's [`reasoning_effort`](https://platform.openai.com/docs/api-reference/chat/create#chat-create-reasoning_effort) is passed to the spawned CLI as `claude --effort <level>` for `low`, `medium`, `high`, `xhigh` and `max` — the five OpenAI values `claude` has a level for. `none` and `minimal` have no CLI level and are reported in the table above rather than rounded; so is any other value, which never reaches argv, so a typo cannot fail the spawn. Without the field the argv is unchanged. The level is part of the cache key, so answers at different efforts never share a slot. On the TUI lane the pane is booted before the request with `OCP_TUI_EFFORT`, so a per-request level cannot reach it and is reported instead. To confirm the level a request ran at, look for `"effort"` on its `claude_spawned` line in the proxy log (`~/.ocp/logs/proxy.log` for the service `setup.mjs` installs); the key is present only when `--effort` was passed.
+
+**These are not unwired fields, they are absent knobs.** `claude` exposes no `--max-tokens`, `--stop`, `--seed`, `--temperature` or `--top-p`; its only budget flags are `--max-budget-usd` (a dollar cap) and `--autocompact` (the context window, not the output). Honouring them would mean OCP post-processing the model's output.
+
+**`max_tokens` deserves a second look if you are using it for cost control** — it does not cap anything here. Use `--max-budget-usd` on the CLI side, or a per-key quota (§ API Keys), instead.
+
+### A `429` from `/v1/chat/completions` has two causes
+
+Since 3.35.0 the proxy returns `429 { "error": { "type": "rate_limit_error" } }` for **two different things**. They are genuinely the same kind of answer — *slow down* — which is why they share a shape, and **an ordinary 429 handler that backs off and honours `Retry-After` is correct for both.** What differs is how long the wait is and whether waiting in this process can ever end it:
+
+| cause | what it means | `/health` counter | `Retry-After` | can backing off clear it? |
+|---|---|---|---|---|
+| OCP is full | more requests are in flight and queued than `CLAUDE_MAX_CONCURRENT` + `CLAUDE_MAX_QUEUE` allow | `stats.queueRejections` | **always** present, and short — seconds | yes |
+| the **upstream** wall | the Anthropic subscription or rate limit the spawned `claude` hit | `stats.upstreamRateLimits` | only when the upstream text said when | **not within this process** — it clears on the upstream's schedule, which can be hours |
+
+So a client that only implements *back off and retry* is safe, not wrong. A client that can do better reads `Retry-After` when it is there and the message when it is not: `usage limit` / `rate limit` / `hit your session limit` text means the second row, and a client with somewhere else to go should go there rather than spend its retry budget on a wall that cannot move.
+
+**Choosing where to go is the client's job, not OCP's.** The proxy reports the condition accurately and stops there; it does not retry against another upstream, switch providers, or hold a queue on your behalf. If you want failover, configure it in the agent framework or SDK that calls OCP.
+
+The two counters are what an **operator** reads to tell "we hit the wall" from "the proxy is saturated" — a distinction `stats.errors` never made. Before 3.35.0 the second row was a `500 proxy_error`, which told every client the proxy had broken.
+
+**One shape cannot carry the status, and which one is not what you would guess.** With `stream: true` **and no `tools`**, the SSE headers go out *before* the spawn produces anything (so the heartbeat can cover the silent window), and a status cannot be un-sent — so an upstream wall arrives as an SSE error frame with `200`. It is still counted in `stats.upstreamRateLimits` and logged with `"lane":"streaming"`, so the operator view stays complete even though the status is not. See [#482](https://github.com/dtzp555-max/ocp/issues/482).
+
+A **streaming request that declares `tools`** is not affected, and that is the shape agents actually send: with tool calling on (the default since 3.34.0) OCP completes the turn before it writes any SSE, so a wall still comes back as a real `429`. Measured against a live 3.35.0 instance whose upstream fails with a wall:
+
+| request | status | lane, in the proxy's own log (`/logs`) |
+|---|---|---|
+| `stream: true` **with** `tools` | **429** | `buffered` |
+| `stream: true` without `tools` | 200 + SSE error frame | `streaming` |
+
+So the blind spot is real but narrow: it needs `stream: true`, no tools — or `OCP_TOOL_CALLING=0`, or a request the tool path excludes (`response_format`, the legacy `functions` shape, `tool_choice: "none"`).
 
 ## Environment Variables
 
@@ -214,28 +278,32 @@ The canonical list lives in [`models.json`](./models.json) — the single source
 | `CLAUDE_PROXY_PORT` | `3456` | Listen port (server-side). Also consumed by the OpenClaw `ocp-plugin` to dial the local proxy. |
 | `OCP_PROXY_URL` | *(unset)* | Plugin-side full URL override (e.g. `http://10.0.0.5:3456`). Wins over `CLAUDE_PROXY_PORT` when both are set. Read by `ocp-plugin/index.js` only — server ignores it. |
 | `CLAUDE_BIND` | `127.0.0.1` | Bind address (`0.0.0.0` for LAN access) |
+| `OCP_ALLOWED_HOSTS` | *(empty)* | Comma-separated `host[:port]` this proxy is served on. Only needed when a browser reaches it at a **public DNS name** — IP literals, `localhost` and `*.local` need no declaration because neither can be pointed at loopback by public DNS. Also required behind a reverse proxy that rewrites `Host` (nginx's default `proxy_pass`; Caddy preserves it). See [ADR 0020](docs/adr/0020-declared-hosts.md). |
 | `CLAUDE_AUTH_MODE` | `none` | Auth mode: `none`, `shared`, or `multi` |
 | `OCP_ADMIN_KEY` | *(unset)* | Admin key for key management (multi mode) |
 | `CLAUDE_BIN` | *(auto-detect)* | Path to claude binary |
 | `CLAUDE_TIMEOUT` | `600000` | Request timeout (ms, default: 10 min) |
+| `OCP_TOOL_CALLING` | `1` | OpenAI tool calling over the MCP bridge (ADR 0022). `0` restores the pre-0022 behaviour: declared `tools` are dropped, answered as text, and counted in `/health`'s `stats.toolRequestsDropped` with the reason logged. |
+| `OCP_TOOL_TURN_QUIESCE_MS` | `2000` | Milliseconds to wait for the model's message-end signal after a tool call before ending the turn anyway. The healthy path never reaches it — the signal arrives first — so this is a **ceiling on the degraded path**, not a target: it bounds what happens if a `claude` build accepts `--include-partial-messages` but stops emitting `stop_reason: "tool_use"`. Every `openai_tool_calls` log line records `endedOn` (`signal` / `quiescence` / `close`); a run of `quiescence` means re-measure. |
 | `CLAUDE_HEARTBEAT_INTERVAL` | `0` | Streaming SSE keepalive interval (ms). `0` = disabled. See ["Streaming heartbeat"](#streaming-heartbeat) below. |
 | `CLAUDE_MAX_CONCURRENT` | `8` | Max concurrent claude processes (`-p`/stream-json path) |
 | `CLAUDE_MAX_QUEUE` | `16` | Max requests **waiting** for a `-p` concurrency slot. Beyond `CLAUDE_MAX_CONCURRENT`, requests queue (up to this cap) instead of being rejected; when the queue is **also** full, the request gets `HTTP 429` + `Retry-After` (not an opaque 500). Surfaced on `/health.concurrency` + `/health.stats.queueRejections`. |
 | `CLAUDE_QUEUE_RETRY_AFTER` | `5` | Seconds advertised in the `Retry-After` header on a `-p` concurrency-overflow `429`. |
-| `CLAUDE_MAX_PROMPT_CHARS` | *(derived)* | Prompt truncation limit in chars. Default derives from the models.json SPOT: `max(contextWindow) × 3` — currently **600,000** (≈150–200k tokens). Setting this env var (or the runtime settings API) overrides the derivation absolutely. See [ADR 0009](docs/adr/0009-spot-derived-prompt-budget.md). Note: very large prompts burn subscription-window quota quickly and slow TTFT; the TUI-mode paste path is untested beyond ~hundreds of KB. Applies to **text only** — image bytes bypass this budget (see [Images / Multimodal](#images--multimodal-vision)). |
+| `CLAUDE_MAX_PROMPT_CHARS` | *(derived per model)* | Prompt truncation limit in chars. By default there is **no single limit**: each request is bounded by the named model's own `contextWindow × 3` from the models.json SPOT — **3,000,000** for the native-1M models (`claude-opus-5`, `-4-8`, `-4-7`, `claude-sonnet-5`) and **600,000** for the 200k models (`claude-opus-4-6`, `claude-sonnet-4-6`, `claude-haiku-4-5`). Setting this env var (or `ocp settings maxPromptChars`) overrides the derivation absolutely, applying that one number to **every** model. See [ADR 0011](docs/adr/0011-per-model-prompt-char-budget.md) (supersedes [ADR 0009](docs/adr/0009-spot-derived-prompt-budget.md)'s single global ceiling). Note: very large prompts burn subscription-window quota quickly and slow TTFT; the TUI-mode paste path is untested beyond ~hundreds of KB. Applies to **text only** — image bytes bypass this budget (see [Images / Multimodal](#images--multimodal-vision)). |
 | `OCP_STRUCTURED_MAX_ATTEMPTS` | `3` | Max attempts (initial + retries) to coerce a schema-valid JSON reply when a request uses OpenAI `response_format`. Fail-closed: a non-numeric value keeps the default. See [Structured Outputs](#structured-outputs-openai-response_format). |
-| `CLAUDE_SESSION_TTL` | `3600000` | Session expiry (ms, default: 1 hour) |
+| `CLAUDE_AUTH_CHECK_INTERVAL_MS` | `600000` | How often the background `claude auth status` probe runs (ms, default: 10 min). Lower it for faster detection of a real credential outage — the verdict needs **2 consecutive** conclusive rejections, so onset is reported within roughly one interval. Fail-closed parsing: an empty/garbage value keeps the default. Probe outcome is surfaced on `/health.auth.lastOutcome` (`authenticated`/`token-present`/`rejected`/`timeout`/`unavailable`) and the running tally on `/health.auth.consecutiveFailures`, so an operator can tell a host-load timeout from a real credential rejection. **`token-present` is not `authenticated`** — see § "What `auth.ok` means". See [ADR 0010](docs/adr/0010-health-verdict-semantics.md) and [ADR 0014](docs/adr/0014-auth-verdict-measures-what-it-measured.md). |
+| `CLAUDE_AUTH_CHECK_TIMEOUT_MS` | `10000` | Per-probe timeout for that same probe (ms). The probe runs **asynchronously** and never blocks request serving; this only bounds a stuck child. A probe killed by this timeout is **inconclusive** — it measures host load, not credentials, so it never changes `/health.status` or `auth.ok`. Fail-closed parsing: an empty/garbage value keeps the default. |
 | `CLAUDE_CACHE_TTL` | `0` | Response cache TTL (ms, 0 = disabled). Set to e.g. `300000` for 5-min cache. See [Response Cache](#response-cache). |
 | `CLAUDE_ALLOWED_TOOLS` | `Bash,Read,...,Agent` | Comma-separated tools to pre-approve |
 | `CLAUDE_SKIP_PERMISSIONS` | `false` | Bypass all permission checks |
 | `CLAUDE_MCP_CONFIG` | *(unset)* | Path to an MCP server config JSON, passed to the spawned `claude` as `--mcp-config` (both the `-p` path and TUI `OCP_TUI_FULL_TOOLS` panes) |
-| `CLAUDE_MAX_BODY_SIZE` | `5242880` | Max request body size (bytes, default 5 MB). Base64 image payloads inflate ~33%; raise this to admit larger multimodal requests. Fail-closed parsing: a garbage value keeps the default. |
+| `CLAUDE_MAX_BODY_SIZE` | `5242880` | Max request body size, counted in **characters** (UTF-16 code units), not bytes — the body is accumulated as a JS string, so a multi-byte payload can be several times this size on the wire and still be admitted (5,242,880 CJK characters is ~15 MB). Base64 image payloads are ASCII, so for those the two counts coincide and the ~33% base64 inflation applies as written; raise this to admit larger multimodal requests. Fail-closed parsing: a garbage value keeps the default. |
 | `CLAUDE_IMAGE_ALLOW_URL` | `false` | Allow remote `http(s)` image URLs in `image_url` parts. **Off by default** (v1 supports base64 `data:` URIs only). When on, the URL is passed through to Anthropic as a `url` image source — **OCP does not fetch it** (no OCP-side SSRF surface); unreachable/blocked URLs surface as an API error. |
 | `CLAUDE_MAX_IMAGE_BYTES` | `5242880` | Per-image decoded-byte cap (default 5 MB). Over-cap images get `HTTP 413`. |
 | `CLAUDE_MAX_IMAGES` | `20` | Max image parts per request. Over-cap gets `HTTP 413`. |
 | `CLAUDE_MAX_IMAGE_TOTAL_BYTES` | `20971520` | Aggregate decoded-byte cap across all images in a request (default 20 MB). Over-cap gets `HTTP 413`. |
 | `CLAUDE_SYSTEM_PROMPT` | *(unset)* | Operator-wide system-prompt text appended (last) to every request's composed system prompt on the default `-p` path. TUI-mode panes are unaffected (they keep the interactive CLI's own system prompt). Echoed truncated on `/health.systemPrompt`. Note: changing this value and restarting auto-invalidates the response cache (the key carries a boot-config epoch, #177). |
-| `OCP_LOCAL_TOOLS` | *(unset)* | **Single-user, loopback only.** `=1` swaps the default *"you have no local filesystem/shell access"* system-prompt wrapper for a positive one telling the model it **may** use its tools. These are the **server-side `claude` tools** OCP spawns via `-p` (`--allowedTools`) — which, on a loopback instance, run on the operator's own machine, i.e. *local* tools. For a personal instance (e.g. an **OpenClaw** agent on its own local OCP) the default wrapper otherwise makes the model refuse to use tools it legitimately has. Changes **only the prompt**, never the tool surface (governed by `--allowedTools`/`--disallowedTools`; multi-tenant still `--disallowedTools` the whole FS surface). **Does not** enable client-side `tool_calls` for OpenClaw/Cline/etc. — that remains unsupported by design (see § How tools work). Fail-closed: OCP **refuses to boot** if `=1` is combined with `CLAUDE_AUTH_MODE=multi`, a non-loopback bind, or `PROXY_ANONYMOUS_KEY` (mirrors `OCP_TUI_FULL_TOOLS`, ADR 0007). **Inert in TUI mode** (the `-p` wrapper is unused there; the TUI tool surface is `OCP_TUI_FULL_TOOLS`) — a warning is logged. Off by default → the default path is byte-for-byte unchanged. Toggling it auto-invalidates the standard response cache (boot-config epoch, #177). |
+| `OCP_LOCAL_TOOLS` | *(unset)* | **Single-user, loopback only.** `=1` swaps the default *"you have no local filesystem/shell access"* system-prompt wrapper for a positive one telling the model it **may** use its tools. These are the **server-side `claude` tools** OCP spawns via `-p` (`--allowedTools`) — which, on a loopback instance, run on the operator's own machine, i.e. *local* tools. For a personal instance (e.g. an **OpenClaw** agent on its own local OCP) the default wrapper otherwise makes the model refuse to use tools it legitimately has. Changes **only the prompt**, never the tool surface (governed by `--allowedTools`/`--disallowedTools`; multi-tenant passes `--tools ""`, which empties the built-in tool schema outright rather than enumerating what to deny). **Unrelated to client-side `tool_calls`**, which are supported since v3.34.0 regardless of this flag (see § Client-tools boundary): this flag is about what the model may do on the *OCP host*, and a request that declares client tools empties the host-side built-ins for that spawn anyway. Fail-closed: OCP **refuses to boot** if `=1` is combined with `CLAUDE_AUTH_MODE=multi`, a non-loopback bind, or `PROXY_ANONYMOUS_KEY` (mirrors `OCP_TUI_FULL_TOOLS`, ADR 0007). **Inert in TUI mode** (the `-p` wrapper is unused there; the TUI tool surface is `OCP_TUI_FULL_TOOLS`) — a warning is logged. Off by default → the default path is byte-for-byte unchanged. Toggling it auto-invalidates the standard response cache (boot-config epoch, #177). |
 | `CLAUDE_NO_CONTEXT` | `false` | Suppress CLAUDE.md and auto-memory injection (pure API mode) |
 | `PROXY_API_KEY` | *(unset)* | Bearer token for shared-mode authentication |
 | `PROXY_ANONYMOUS_KEY` | *(unset)* | Well-known anonymous key (multi mode) — this exact string bypasses `validateKey()` and grants public access. Exposed via `/health.anonymousKey` only to localhost, or to all callers when `PROXY_ADVERTISE_ANON_KEY=1`. Full setup + security notes: [docs/lan-mode.md § Anonymous Access](docs/lan-mode.md#anonymous-access-optional). |
@@ -249,13 +317,79 @@ The canonical list lives in [`models.json`](./models.json) — the single source
 | `OCP_TUI_ENTRYPOINT` | `cli` | (TUI-mode) Billing-classifier labeling: `cli` pins `cc_entrypoint=cli`; `auto` self-classifies via TTY; `off` leaves inherited env untouched. See [docs/tui-mode.md](docs/tui-mode.md#tui-entrypoint). |
 | `OCP_TUI_EFFORT` | `low` | (TUI-mode) `--effort` level for the interactive spawn (`low`/`medium`/`high`/`xhigh`/`max`/`inherit`). Explicit `low` cuts TTFT p50 ~40% vs an inherited `xhigh`; invalid values fall back to `low`. See [docs/tui-mode.md](docs/tui-mode.md#tui-other-vars). |
 | `OCP_TUI_STREAM` | `0` (off) | (TUI-mode) `=1` emits real SSE `delta.content` chunks (block-level) from claude's `MessageDisplay` hook instead of buffering; transcript stays authoritative and divergent turns are refused. Caveats (tool-using turns, zero-delta detection) in [docs/tui-mode.md § `OCP_TUI_STREAM`](docs/tui-mode.md#ocp-tui-stream). |
+| `OCP_INSTANCE_NAME` | *(empty)* | Operator label for a NON-primary instance, reported on `/health` as `instanceName`. Empty means the primary. The **server** never branches on the value; `ocp doctor` reads the declaration off the unit file to tell a deliberate second instance from a leftover duplicate — see § "Running more than one instance on a host". |
 | `OCP_TUI_STREAM_HOLDBACK` | `100` | (TUI-mode, streaming) Characters withheld before the first chunk — keeps the auth-banner gate alive and is the knob for tool-using turns. See [docs/tui-mode.md § `OCP_TUI_STREAM_HOLDBACK`](docs/tui-mode.md#ocp-tui-stream-holdback). |
 | `OCP_TUI_STREAM_DIR` | `$HOME/.ocp-tui/stream` | (TUI-mode, streaming) Directory for the hook script/settings + per-session delta sink (one sink per session-id, so concurrent turns never interleave). See [docs/tui-mode.md](docs/tui-mode.md#ocp-tui-stream). |
 | `OCP_TUI_STREAM_POLL_MS` | `100` | (TUI-mode, streaming) Interval at which OCP drains the delta sink; the hook fires at block granularity so a finer poll buys nothing. See [docs/tui-mode.md](docs/tui-mode.md#ocp-tui-stream). |
 | `OCP_TUI_MAX_CONCURRENT` | `2` | (TUI-mode) Max concurrent interactive TUI turns, independent of `CLAUDE_MAX_CONCURRENT`. Excess turns queue (bounded); a full queue yields 503. See [docs/tui-mode.md](docs/tui-mode.md#tui-other-vars). |
-| `OCP_TUI_POOL_SIZE` | `0` (off) | (TUI-mode) Number of pre-booted warm `claude` panes (max `4`) so a request skips the cold boot — measured p50 `10.17s` → `6.00s`. Each warm pane is a live idle process; panes are single-use. See [docs/tui-mode.md § `OCP_TUI_POOL_SIZE`](docs/tui-mode.md#ocp-tui-pool-size). |
+| `OCP_TUI_POOL_SIZE` | `0` (off) | (TUI-mode) Number of pre-booted warm `claude` panes (max `32`) so a request skips the cold boot — measured p50 `10.17s` → `6.00s`. Each warm pane is a live idle process; panes are single-use. Keep it small on a small host. See [docs/tui-mode.md § `OCP_TUI_POOL_SIZE`](docs/tui-mode.md#ocp-tui-pool-size). |
+| `CLAUDE_CAPABILITY_PROBE_TIMEOUT_MS` | `10000` | Budget for the boot-time capability probe ([#455](https://github.com/dtzp555-max/ocp/issues/455)). ~50× the measured cost (0.17–0.21 s), sized generously on purpose: overrunning it yields `inconclusive`, which **warns and boots**, so a tight value would silently turn the gate off on a loaded host rather than failing visibly. |
+| `OCP_SKIP_CAPABILITY_PROBE` | *(unset)* | When `=1`, skip the boot-time `claude` capability probe ([#455](https://github.com/dtzp555-max/ocp/issues/455)). The probe spawns `claude` once at startup with OCP's **real** spawn argv and a deliberately missing `--system-prompt-file`, and refuses to start only if the CLI answers `unknown option '--<flag>'` — i.e. only on observed absence. It costs no quota (no model turn; measured 0.18–0.21 s) and anything it cannot classify is logged as a warning and boots. Set this if you want to run against a CLI you know is missing a flag, and accept that every request will fail. |
 | `OCP_SKIP_AUTH_TEST` | *(unset)* | When `=1`, skip the `claude -p` auth probe during `setup.mjs`. Under the announced (currently **paused**) 2026-06-15 billing split this probe would draw from the metered Agent SDK credit pool; set this to avoid burning a probe on re-installs or `ocp update` runs. Auth is validated at the first real request. |
 | `OCP_TUI_FULL_TOOLS` | *(unset)* | (TUI-mode, **single-user only**) `=1` grants the interactive session the same tool surface as the `-p` path (`--allowedTools` + optional `--mcp-config`) so a trusted single operator can run a tool-using / MCP agent on the subscription pool. Safe because TUI refuses to boot under `AUTH_MODE=multi`. See [docs/tui-mode.md § `OCP_TUI_FULL_TOOLS`](docs/tui-mode.md#ocp-tui-full-tools). |
+| `OCP_TUI_TOOLS` | *(unset)* | (TUI-mode) Restrict which **built-in** tools the interactive pane may use, via `claude --tools` (e.g. `Read,Glob,Grep,WebSearch,WebFetch`). `--tools` is the tool-*availability* registry, not a permission layer, so an omitted tool is simply never offered and cannot hang a headless pane on an unanswerable permission prompt. Unset, empty or whitespace-only = all built-in tools available (default). Applies to the default MCP-walled surface only (not `OCP_TUI_FULL_TOOLS`, whose surface is `CLAUDE_ALLOWED_TOOLS` or its hardcoded default set). Narrows what the model is *offered*; it is not a trust boundary. See [docs/tui-mode.md § `OCP_TUI_TOOLS`](docs/tui-mode.md#ocp-tui-tools). |
+| `OCP_DIR` | *(auto)* | **Tooling only — the server never reads it.** Absolute path to the OCP install directory, used by `ocp doctor` and `ocp update`. Normally unnecessary: the maintenance scripts resolve the install from their own file location, so an install at `/opt/ocp`, or one driven under `sudo` (where `$HOME` is `/root`), is found without configuration. Set it only to override that resolution. A **relative** value is refused (and the `install_dir` check is raised to WARN so you see the refusal). `ocp doctor` prints the directory it actually used — and where that answer came from — on its `install_dir` line either way. **Not a free-form path:** the fresh-install path starts with `rm -rf <install dir>`, so a directory is only accepted as a deletion target when it is absent, empty, or verifiably an OCP install (`package.json` named `open-claude-proxy`, or ≥2 of `server.mjs`/`setup.mjs`/`ocp`/`models.json`); anything else is refused before any step runs. See [Troubleshooting § "`ocp update` wants a fresh install"](docs/troubleshooting.md#update-fresh-install). |
+
+### What `auth.ok` means
+
+`/health`'s `auth` block answers "can this proxy authenticate", and it is deliberately conservative about saying yes. Two pairs of fields, deliberately separate: **`okSource` / `okAt`** say how and when `auth.ok` was established, while **`lastOutcome` / `lastCheck`** describe the last probe. A probe that cannot conclude updates only the second pair.
+
+**The table is keyed on `okSource`**, because that is the field the verdict's meaning turns on. `lastOutcome` describes the probe, and the probe is not always what set `auth.ok`.
+
+| `okSource` | `auth.ok` | `lastOutcome` | what was actually established |
+|---|---|---|---|
+| `none` | `null` | `none` | no probe has completed yet — the state at boot |
+| `probe` | `true` | `authenticated` | the probe ran and the child resolved its own credential from a file or the keychain |
+| `probe` | `null` | `token-present` | a token was in the child's environment and the probe exited 0. **That proves presence, not validity** |
+| `probe` | `false` | `rejected` | the probe ran to completion and the credential was refused |
+| `request` | `true` | *preserved* | a real completion succeeded — the strongest evidence available, and free |
+| `expired` | `null` | *preserved* | a request established it, but longer ago than the freshness window: "it worked; we do not know now" |
+
+**`lastOutcome` is not part of the request-verified verdict, and that is deliberate.** A completed request sets `okSource: "request"` and leaves `lastOutcome` exactly as the probe last set it — overwriting it would make `/health` claim a probe ran when none did. So on a host that supplies the token through the environment, the **steady state is `okSource: "request"` + `lastOutcome: "token-present"`**, and that pairing is normal rather than contradictory. It is also the state three of the four instances in the reference fleet spend most of their time in.
+
+> **There is no `lastOutcome: "verified-by-request"`.** Earlier revisions of this table, of ADR 0014 and of the CHANGELOG all promised one; the server has never emitted it and by design never will (see the paragraph above). A monitor written against that value could not match any real response. **Key on `okSource: "request"`.** Corrected in #342.
+
+**Inconclusive probes are not a row here**, because they leave the verdict alone: a `timeout` or `unavailable` writes `lastOutcome`, `lastCheck`, `message` and `consecutiveInconclusive`, and leaves `ok`, `okSource` and `okAt` untouched. That is the point — a probe killed by host load measured load, not the credential.
+
+**Why `token-present` is not `authenticated`.** `claude auth status` exits 0 whenever a token is present, without checking it: a fabricated token yields exit 0 and `loggedIn: true`. On a host that supplies `CLAUDE_CODE_OAUTH_TOKEN` through a systemd `EnvironmentFile` or an inlined unit — which is how OCP is normally deployed on Linux — the probe therefore cannot distinguish a working credential from an expired one. Reporting `authenticated` there is what issue #308 found: `/health` asserting the proxy was authenticated while every request failed on authentication. See [ADR 0014](docs/adr/0014-auth-verdict-measures-what-it-measured.md).
+
+**A `null` is not a failure.** It means no conclusive verdict, `ocp doctor` reports it as WARN rather than FAIL, and it does not block `ocp update`. On such a host the first successful request moves it to `true`.
+
+**`auth.ok` never moves `status`.** `proxyHealthStatus` reads `consecutiveFailures` and never `ok`, so no verdict in the table above can flip a host to `degraded`.
+
+**The tally it reads is a different matter, and this is the part worth knowing.** Conclusive probe *rejections* raise `consecutiveFailures` (ADR 0010), and **any successful request clears it** — a deliberate restoration of ADR 0010's self-heal, unqualified by which lane served the request (see [ADR 0014](docs/adr/0014-auth-verdict-measures-what-it-measured.md) § Consequences). So a host reporting `degraded` can return to `ok` on the first request that succeeds, with no probe having run in between. If you are debugging `status` — `ocp update`'s post-flight check and the dashboard's status card both read it, and the dashboard has no other auth signal — do not assume it is probe-driven only.
+
+*(This paragraph said "**`status` is unaffected by any of this** … never by `auth.ok`" until #361. The second clause was true and the bolded headline was not: it read as though nothing in this section could touch `status`, while a successful request has always cleared the tally that decides it.)*
+### Running more than one instance on a host
+
+`DEFAULT_PORT` (3456) is the primary and never changes — it is the single source of truth in `lib/constants.mjs`, and CI hard-fails any other port literal in source. A host that needs a **second** instance takes `DEFAULT_PORT + n` in allocation order, and **must declare itself**:
+
+```ini
+# /etc/systemd/system/ocp-<name>.service
+Environment=OCP_INSTANCE_NAME=<name>
+Environment=CLAUDE_PROXY_PORT=3457
+Environment=CLAUDE_BIND=127.0.0.1
+User=<the identity this instance's spawns should have>
+```
+
+The name appears on `/health` as `instanceName` (empty string on the primary), so an instance is discoverable from the outside rather than only by reading the box's unit files.
+
+**The reason a second instance exists at all is Unix identity, not load.** OCP spawns a `claude` child per request and that child inherits the *service's* identity. An agent that answers untrusted users therefore needs its own instance under its own user — otherwise a prompt injection runs with whatever the primary's account can do. This cannot be solved inside one process: the spawn identity comes from the unit's `User=`, so it is one identity per unit.
+
+**Two things this convention exists to prevent**, both of which happened:
+
+- A version sweep that probes only `:3456` reports the fleet clean while a second instance sits a release behind. Enumerate declared instances, not hosts.
+- `ocp doctor`'s multi-unit check could not tell a deliberate second instance from a leftover duplicate, so it warned on a correct configuration every run — and a warning that always fires is one people learn to skip. On the host that reported this, a genuine leftover duplicate was sitting next to the intended instance and the permanent false alarm is what buried it.
+
+**What `ocp doctor` does with the declaration.** The multi-unit check reads `OCP_INSTANCE_NAME` **from each unit file** — `Environment=` on systemd, the `EnvironmentVariables` dict in a launchd plist — never from `/health`. That is deliberate: `doctor` runs before and around a restart, and a leftover duplicate is typically *enabled but not running*, so the live endpoint cannot see the one thing the check exists to find. A host's enabled OCP units are **resolved** when every unit is distinguishable from every other by both the port it binds and the identity it claims. On a host with **more than one** enabled OCP unit, `doctor` then reports one of three things (a host with one unit, or none, says nothing — the question never arises):
+
+| What it finds | What it says |
+|---|---|
+| Two or more units on the **same port** | WARN — a boot race, exactly as before. A declaration never silences this: two processes cannot share a port however well they are labelled. |
+| Two or more units claiming the **same identity** on different ports | WARN — undeclared multiplicity. Both can start, so nothing breaks loudly; the host simply cannot say which is intended. An absent `OCP_INSTANCE_NAME` **is** a claim to be the primary, so two undeclared units collide here. |
+| Every unit distinct on both | INFO — a one-line inventory (`"ocp.service" :3456 (primary), "ocp-wifibot.service" :3457 ("wifibot")`), so "verified correct" and "nothing looked" are not the same silence. |
+
+Declaring the extra instance is therefore the cheaper of the two remedies — it costs one `Environment=` line and loses nothing — and disabling the unit you did not want is the other. `doctor` nominates neither: which one is intended is not something it can know.
 
 ### Streaming heartbeat
 
@@ -278,6 +412,12 @@ $ ocp settings maxPromptChars 200000
 $ ocp settings maxConcurrent 4
 ✓ maxConcurrent = 4
 ```
+
+`maxPromptChars` is a **global** override: setting it pins the truncation ceiling to that one
+number for every model, replacing the per-model derivation. Left unset, `ocp settings` reports
+the fallback (600,000) and each model uses its own `contextWindow × 3`. There is no way to
+clear the override back to per-model derivation over `PATCH` — restart without
+`CLAUDE_MAX_PROMPT_CHARS` to do that. See [ADR 0011](docs/adr/0011-per-model-prompt-char-budget.md).
 
 ## LAN & multi-user
 
@@ -302,7 +442,7 @@ Setup, the ~6-second latency floor, real-SSE streaming (`OCP_TUI_STREAM`), the w
 
 ## Upgrading
 
-Run **`ocp update`** — it smart-picks the path. A **patch bump** (e.g. `v3.21.0 → v3.21.1`) takes the light path (git pull + npm install + restart); a **cross-minor** jump (e.g. `v3.18 → v3.22`) takes the full path (pre-flight, snapshot, `setup.mjs` with plist env-merge, restart, post-flight `/health` + `/v1/models` verification). `ocp update --check` shows available updates without applying.
+Run **`ocp update`** — it smart-picks the path. If the tree is already at the latest release but the **running service** is stale (e.g. a previous update was interrupted before it restarted), it takes a **restart-only** path: no git/npm changes, just a restart + post-flight `/health` verification. A **patch bump** (e.g. `v3.21.0 → v3.21.1`) takes the light path (git pull + npm install + restart); a **cross-minor** jump (e.g. `v3.18 → v3.22`) takes the full path (pre-flight, snapshot, `setup.mjs --reconfigure-only` — writes the service unit/plist with env-merge but does not itself start anything — then a dedicated restart phase, then post-flight `/health` + `/v1/models` verification). `ocp update --check` shows available updates without applying.
 
 Manual flags, rollback (`ocp update --rollback`), snapshots, and the OpenClaw model auto-sync (v3.11.0+): **[docs/upgrading.md](docs/upgrading.md)**.
 
@@ -334,6 +474,18 @@ Proxy: up 6h 32m | 23 reqs | 0 err | 0 timeout
 
 **Web Dashboard:** open `http://<host>:3456/dashboard` in any browser for real-time per-key usage, request history, plan utilization, and system health (screenshot + details in [docs/lan-mode.md § Monitoring](docs/lan-mode.md#monitoring-server-side)).
 
+### Per-request tokens and prompt-cache hits (proxy log)
+
+Each spawn's cost is on its log lines in the proxy log (`~/.ocp/logs/proxy.log` for the service `setup.mjs` installs). The values are read from the `claude` CLI's own stream-json events, and OCP computes nothing itself:
+
+| event | fields | what they tell you |
+|---|---|---|
+| `claude_ok` | `inputTokens`, `outputTokens`, `cacheWriteTokens`, `cacheReadTokens` | The four counts from the CLI's `result.usage`. `inputTokens` is only the uncached remainder. The whole prompt is the sum of the three input fields. A conversation that re-writes itself into the cache on every call shows a large `cacheWriteTokens` and a `cacheReadTokens` that never grows (#512). Absent when the CLI reported no usage, for example on a tool turn, whose spawn is ended before its result event. |
+| `claude_spawned` | `systemPromptSha`, `toolsSha` (tool requests only), `blockCount` | The first 12 hex characters of sha256 of the system prompt and of the declared tools, plus the number of content blocks sent. The prompt cache matches tools, then system, then messages, in that order. So if a sha changes between two requests of one conversation, that layer invalidated everything after it. Content is never logged. |
+| `claude_stream_event` (`type: "rate_limit_event"`) | `info.status`, `info.rateLimitType`, `info.resetsAt`, `info.windows.<name>.utilization` | The CLI's own view of the subscription windows (`five_hour`, `seven_day`), per spawn. A shape OCP does not recognise is logged as the old 200-character `data` prefix instead. |
+
+The fields are read from `claude` 2.1.280's event shapes. They are not a documented contract, so if a CLI upgrade removes them, the keys disappear from these lines rather than holding wrong values.
+
 ### All Commands
 
 ```
@@ -351,8 +503,6 @@ ocp settings           View tunable settings
 ocp settings <k> <v>   Update a setting at runtime
 ocp logs [N] [level]   Recent logs (default: 20, error)
 ocp models             Available models
-ocp sessions           Active sessions
-ocp clear              Clear all sessions
 ocp restart            Restart proxy
 ocp restart gateway    Restart gateway
 ocp update             Update to latest version
@@ -373,7 +523,7 @@ export CLAUDE_CACHE_TTL=300000   # cache responses for 5 minutes
 ```
 
 **How it works:**
-- Cache key = SHA-256 of `v2|<keyId or "anon">|model + messages + temperature + max_tokens + top_p`
+- Cache key = SHA-256 of `v2|<keyId or "anon">|model + messages + temperature + max_tokens + top_p + reasoning_effort`
 - **Per-key isolation** — different API keys never share cache entries; anonymous callers share one `anon` pool
 - Cache hits return instantly — no Claude CLI process spawned. **Streaming hits** are replayed as multiple SSE chunks (80 codepoints each), not one large delta, so incremental render is preserved
 - **`cache_control` bypass** — a request carrying an Anthropic `cache_control` annotation (top-level or nested in `content[]`) skips OCP's cache entirely, so it doesn't interfere with Anthropic-side prompt caching
@@ -387,7 +537,7 @@ curl -X DELETE http://127.0.0.1:3456/cache   # clear all cached responses
 ocp settings cacheTTL 0                       # disable at runtime
 ```
 
-Cache is **disabled by default** (`CLAUDE_CACHE_TTL=0`). All data is stored locally in `~/.ocp/ocp.db`. **Hash format upgrade in v3.13.0:** legacy `v1` cache rows don't match new `v2`-format lookups; they orphan and are reaped by the TTL cleanup interval within one window — no migration script required.
+Cache is **disabled by default** (`CLAUDE_CACHE_TTL=0`). All data is stored locally in `~/.ocp/ocp.db`. **Cache keys resolve model aliases as of v3.25.0:** a request for an alias (`opus`, `sonnet`, `haiku`, or a legacy alias like `claude-haiku-4-5`) is now keyed on the canonical model it resolves to, not on the string the client sent. Two consequences, both one-time and self-healing: rows written before the upgrade don't match the new lookups, so they orphan and are reaped by the TTL cleanup interval within one window — no migration script required; and an alias now correctly shares a cache slot with its canonical id, since both produce an identical spawn. Scope: for the **normal** cache only alias-addressed rows rekey — rows keyed on a literal model id keep matching, *unless* you run `OCP_LOCAL_TOOLS=1`, in which case the whole normal cache rekeys once because v3.25.0 also reworded that wrapper and the wrapper text feeds the config epoch. **Every structured-output row rekeys regardless**, since the same change folds the config epoch into the structured key, which it previously omitted. This is what makes an alias repoint (such as v3.25.0's `opus` → `claude-opus-5`) take effect immediately instead of being masked by the cache until TTL expiry. **Hash format upgrade in v3.13.0:** legacy `v1` cache rows don't match new `v2`-format lookups; they orphan and are reaped by the TTL cleanup interval within one window — no migration script required.
 
 ## Structured Outputs (OpenAI `response_format`)
 
@@ -484,7 +634,7 @@ silent drop):
 
 | Cap | Env var | Default | Error |
 |-----|---------|---------|-------|
-| Request body | `CLAUDE_MAX_BODY_SIZE` | 5 MB | `413` request body too large |
+| Request body | `CLAUDE_MAX_BODY_SIZE` | 5,242,880 characters | `413` request body too large |
 | Per-image bytes | `CLAUDE_MAX_IMAGE_BYTES` | 5 MB | `413` `image_too_large` |
 | Total image bytes | `CLAUDE_MAX_IMAGE_TOTAL_BYTES` | 20 MB | `413` `images_too_large` |
 | Image count | `CLAUDE_MAX_IMAGES` | 20 | `413` `too_many_images` |
@@ -527,19 +677,40 @@ After installing, use `/ocp` slash commands in your chat: `/ocp status`, `/ocp u
 
 ## Troubleshooting
 
+**`/usage` answers `502` (or `ocp usage` reports an HTTP error) while chat works.** Since 3.37.0 the proxy logs `credential_source_selected` when it passes over an expired credential source in favour of a valid one — look for `"skippedExpired":["file"]`. That means a stale `~/.claude/.credentials.json` (the Linux-style file) is sitting next to a live macOS keychain entry; on macOS nothing rewrites that file, so it never self-heals. The proxy now picks the valid source anyway; removing the stale file is optional and is your call. If instead the log shows `"source":"env"`, `CLAUDE_CODE_OAUTH_TOKEN` is set for the service and wins outright — it is never expiry-checked, so a stale value there produces the same symptom and only unsetting it fixes it.
+
 The simplest path: ask your AI — paste `Run `ocp doctor` and follow its `next_action`. Tell me if you hit anything that needs human input.` The doctor emits a JSON `next_action` with `ai_executable[]` (commands to run verbatim) and `human_required[]` (usually just OAuth).
 
 **Most common issues:**
 
 - **`EADDRINUSE: port 3456 already in use`** — an old OCP instance is bound. Find it (`lsof -nP -iTCP:3456 -sTCP:LISTEN`) and stop it (`launchctl bootout gui/$(id -u)/dev.ocp.proxy` on macOS, `systemctl --user stop ocp-proxy` on Linux). There is no `ocp stop` — the proxy is a service; `ocp restart` bounces it.
-- **`node: command not found` / version error** — OCP needs Node.js 22.5+ (`node --version`).
+- **`node: command not found` / version error** — OCP needs Node.js 22.13+ (`node --version`). The floor is 22.13 and not 22.5 because `keys.mjs` imports `node:sqlite` at module load and `server.mjs` imports `keys.mjs` at module load, so a Node that needs `--experimental-sqlite` cannot start OCP at all — and nothing on the launch path passes that flag. Node removed the flag requirement in **v22.13.0** and **v23.4.0** (see nodejs.org/api/sqlite.html § History) — so **23.0–23.3 are also excluded**, which is why the declared range is `>=22.13.0 <23.0.0 || >=23.4.0` and not a single floor.
 - **`claude: command not found`** — install the Claude CLI, run `claude auth login`, then re-run `node setup.mjs`.
+- **OCP refuses to start with `FATAL: this build of \`claude\` does not support --<flag>`** — your Claude CLI is missing a flag OCP passes on every request, so every request would 500. Run `claude update` (or reinstall the CLI) and start OCP again. This is the **boot-time capability probe** ([#455](https://github.com/dtzp555-max/ocp/issues/455)): OCP builds its real spawn argv, points `--system-prompt-file` at a path that does not exist, and reads which of the two errors comes back — `System prompt file not found` (every flag known) or `unknown option '--x'` (one is not). It costs no quota, because the CLI stops at argument validation without starting a model turn. **Only an observed `unknown option` refuses the boot**; a missing binary, a slow host, or an unfamiliar message logs `claude_capability_probe_inconclusive` and starts normally, so the gate can never brick a fleet on an ambiguous reading. Set `OCP_SKIP_CAPABILITY_PROBE=1` to disable it.
+- **Every request returns 500 with `error: unknown option '--system-prompt-file'`** — the same cause, on an instance where the probe is disabled or inconclusive. OCP passes the system prompt as a file rather than on the command line (see [Security](#security)); the flag is measured working on `claude` **2.1.233+** and is absent from `claude --help`'s option list, so you cannot confirm it there. Run `claude update` and restart OCP.
+- **Stray `ocp-sysprompt-*.txt` files in your temp directory** — OCP writes the system prompt to a `0600` temp file per request (it is passed as `--system-prompt-file`, not in argv — see [Security](#security)) and removes it when the turn ends. A **hard kill** of the proxy (`SIGKILL`, a crash, a power loss) skips that cleanup, so one file per in-flight request can survive. They are owner-only and harmless; delete them if you like. Normal restarts, timeouts, spawn failures and client disconnects all clean up.
 - **Usage shows "unknown" / 401** — usually an expired Claude CLI session: `claude auth login && ocp restart`. For the *permanent* TUI-mode `Please run /login · API Error: 401` that re-login can't fix, see [docs/troubleshooting.md § permanent TUI-mode 401](docs/troubleshooting.md#tui-401).
+- **`ocp update` refuses to restart** (`could not determine what ... owns the OCP port`, `not managed by any systemd unit`, `nothing is currently listening`, a sudo message, or a rollback-scope message) — deliberate: the restart phase resolves which unit actually owns the port and refuses rather than guesses when it can't tell, or when guessing would be unsafe. See [docs/troubleshooting.md § restart refusal](docs/troubleshooting.md#restart-target-refusal) for what each message means and how to proceed.
+
+- **The dashboard's "add key" / "revoke key" silently does nothing, or returns 403 `forbidden_origin`** — you are reaching OCP at a **public DNS name** (`ocp.example.com`), or through a reverse proxy that rewrites `Host`. Declare the name you serve it on:
+
+  ```
+  OCP_ALLOWED_HOSTS=ocp.example.com
+  ```
+
+  Write the **bare host** when the scheme's own default port is in use — `Origin` omits it, so `ocp.example.com:443` will not match an `https://ocp.example.com` dashboard (OCP flags this at boot). It *is* correct if you serve **plain HTTP on 443**, which is why OCP warns rather than rejects: a declaration carries no scheme, so OCP cannot tell the two apart. Use `host:port` for any non-default port.
+
+  Loopback, LAN addresses, `[::1]`, Tailscale addresses, `localhost` and `*.local` names need **no** declaration — none of them can be pointed at your loopback by public DNS, which is the thing this setting exists to stop ([ADR 0020](docs/adr/0020-declared-hosts.md)). Behind nginx you likely also want `proxy_set_header Host $host;`; Caddy preserves `Host` already.
 
 **Bootstrap quirks (one-time migrations):**
 
+- **Every request started returning 500 `error: unknown option '--system-prompt-file'` after upgrading to v3.32.0** — v3.32.0 stopped putting the system prompt on the command line, because argv is world-readable on Linux (`/proc/<pid>/cmdline`), and passes it as a `0600` file instead ([#453](https://github.com/dtzp555-max/ocp/issues/453)). Your Claude CLI predates the `--system-prompt-file` flag. Run `claude update` (or reinstall the CLI) and restart OCP. Measured working on `claude` **2.1.233+**; the flag is absent from `claude --help`'s option list, so you cannot confirm it there, and since [#455](https://github.com/dtzp555-max/ocp/issues/455) OCP **refuses to start** rather than failing per request when it detects this: the boot log carries `FATAL: this build of `claude` does not support --system-prompt-file`. If you are seeing per-request 500s instead, the boot probe was skipped (`OCP_SKIP_CAPABILITY_PROBE=1`) or returned `claude_capability_probe_inconclusive`.
+- **Dashboard mutations started returning 403 after upgrading to v3.31.0** — v3.31.0 stopped letting an **undeclared public DNS name** vouch for itself, because that shape is indistinguishable from DNS rebinding ([ADR 0020](docs/adr/0020-declared-hosts.md), #446). If your dashboard lives at a real domain, set `OCP_ALLOWED_HOSTS` to it once and restart. Nothing reached by IP, `localhost`, `*.local` or Tailscale is affected.
 - **A TUI session vanished right after upgrading OCP** — if a pre-3.21.1 and a post-3.21.1 instance ran on the same host at the same time during an upgrade, the new instance's one-time boot reap can, once, kill an old-format (`ocp-tui-<8hex>`) live TUI session belonging to the still-running old instance. Restart the affected session (`ocp restart` or re-run your TUI turn) and it returns under the new instance's port-scoped naming.
 - **OpenClaw shows old models after `ocp update` (v3.10→v3.11 only)** — the running shell had the old `cmd_update` cached, so the sync hook doesn't fire on that single jump. Run once: `node ~/ocp/scripts/sync-openclaw.mjs && openclaw gateway restart`. Every future update syncs automatically.
+- **Response-cache hit rate drops once after upgrading to v3.25.0** — only if you run with the cache on (`CLAUDE_CACHE_TTL > 0`; it is off by default). v3.25.0 keys the cache on the resolved model instead of the string the client sent, so alias-addressed rows (and *all* structured-output rows) orphan and are reaped by the TTL cleanup within one window. **No action required.** Details: [docs/troubleshooting.md#cache-rekey-v3250](docs/troubleshooting.md#cache-rekey-v3250).
+- **`ocp update`'s fresh-install path (pre-v3.4.0 hosts) is execution-unverified and now requires an explicit `--fresh-install` flag, dated 2026-08-01 (issue #227)** — this path (`rm -rf ~/ocp`, a fresh `git clone`, `node setup.mjs`) was dead on `main` until #217 reconnected it as a side effect of an unrelated fix; its kind-detection logic and its `--yes` gate are unit-tested, but the real commands it runs have never executed, in CI or by hand. `ocp update --yes` alone no longer runs it — see [docs/upgrading.md § Old version (< v3.4.0)](docs/upgrading.md) for exactly what is and isn't verified, and run `ocp update --fresh-install --yes` only once you've read that.
+- **`start.sh` keeps its pre-issue-#246 bare-`lsof` port check on a host that only ever takes patch bumps** — `start.sh` (the manual launcher; the auto-start service unit/plist never calls it) is regenerated only by `setup.mjs`, which only the full (cross-minor) upgrade path and a fresh install run — `ocp update`'s light/patch-bump path (`_cmd_update_light`) never calls `setup.mjs` and so never rewrites `start.sh`. A host that stays on patch bumps for a while therefore keeps whatever `start.sh` it last got from a full upgrade or install, even after `ocp update`s that already fixed the underlying `scripts/lib/start-sh.mjs` generator. Force a regeneration with `node setup.mjs --reconfigure-only` (writes `start.sh` without enabling/starting the service), or just wait for the next cross-minor upgrade.
 
 Full manual — setup failures, env-var-not-taking-effect-after-restart (launchd bootout+bootstrap vs `kickstart -k`), stuck sessions, "OpenClaw registry out of sync", and the two-layer TUI-mode 401 root cause + fix: **[docs/troubleshooting.md](docs/troubleshooting.md)**.
 
@@ -556,7 +727,22 @@ Top-level files a contributor or operator may need to know:
 | `models.json` | Single source of truth for model IDs, aliases, context windows. See ADR 0003. |
 | `ocp` / `ocp-connect` | User-facing CLI wrappers (server-side / client-side respectively). |
 | `dashboard.html` | Static dashboard served from `/dashboard`. |
+| `lib/constants.mjs` | Shared constants (default port, loopback host, local proxy URL) — one definition for `server.mjs`, `setup.mjs`, the `scripts/` helpers and `lib/tui/`. The bash CLIs cannot import it and carry a keep-in-sync note instead. |
+| `lib/env.mjs` | Fail-closed positive-integer parsing for the numeric env caps (body size, image bytes, …). |
+| `lib/multimodal.mjs` | OpenAI `image_url` content parts → Anthropic image blocks for `claude -p --input-format stream-json`. See § "Images / Multimodal (Vision)". |
+| `lib/net.mjs` | `isLoopbackBind()` — true only for addresses that **cannot** be reached from another host; anything else (`0.0.0.0`, `::`, a concrete LAN/Tailscale IP) counts as network-exposed. Gates TUI mode (`OCP_TUI_ALLOW_LAN`) and the `OCP_LOCAL_TOOLS` boot check, both of which fail closed on a non-loopback bind. |
+| `lib/prompt.mjs` | Pure system-prompt assembly: operator append, per-model truncation budget, wrapper selection. See ADR 0011. |
+| `lib/spawn-auth.mjs` | Pure primitives for `-p` spawn-token resolution and HOME isolation (serial mutex, TTL cache, expiry, label ordering). |
+| `lib/structured-output.mjs` | OpenAI `response_format` helpers — detection, JSON-Schema validation, payload extraction. Class B.1, ADR 0006. |
+| `lib/tool-support.mjs` | `classifyToolRequest()` — which `tools` / `tool_choice` / `function_call` shapes OCP must refuse. See ADR 0013. |
+| `lib/tui/` | Subscription-pool (TUI) mode internals: warm-pane pool, semaphore, session, stream, transcript. |
 | `scripts/sync-openclaw.mjs` | Idempotent OpenClaw registry sync invoked by `ocp update`. See ADR 0004. |
+| `scripts/b2-key-snapshot.mjs` | Records every grandfathered Class B.2 endpoint's response **key set** from the wire (boots a real `server.mjs` against a fixture, probes each endpoint+method pair in `ALIGNMENT.md`'s inventory, records key paths but never values). Two configuration profiles since #357 — `probes` (the default fleet config) and `probesTuiPool` (`CLAUDE_TUI_MODE=true`, `OCP_TUI_POOL_SIZE=1`, `CLAUDE_SKIP_PERMISSIONS=true`), which is what guards `/health`'s `tui.pool` counter bag; both get all 14 pairs and their own coverage check. No real `claude` pane is ever booted: `OCP_TUI_TMUX_BIN` points at a stub `tmux`, and the suite asserts from its log that the only invocation is `list-sessions`. `npm test` fails on any difference from the checked-in snapshot. Run standalone with `node scripts/b2-key-snapshot.mjs`, or `--write` to regenerate after a deliberate, authorized addition (every command covers every profile). |
+| `docs/governance/b2-response-keys.json` | The checked-in snapshot, one block per profile. Its git history is the per-release record of how B.2 surface actually grew — `git log -p docs/governance/b2-response-keys.json`. Its `notCovered` block states what the mechanism cannot see; read it before treating a green run as coverage. |
+| `scripts/lib/service-mode.mjs` | Pure decision layer for `setup.mjs`'s auto-start step — first install vs. `--reconfigure-only` (issue #226). |
+| `scripts/lib/install-autostart.mjs` | Injectable `installAutoStart()` — setup.mjs's auto-start install (legacy-unit migration, unit write, enable/start/bootstrap), extracted so tests can observe real run/fs calls instead of asserting on source text (issue #226). |
+| `scripts/lib/restart-unit.mjs` | Resolves which systemd unit (Linux) or launchd job (macOS) actually owns the OCP port before the upgrade/rollback restart phase touches anything — refuses rather than guesses when it can't tell. The two platforms verify different things (issue #239): Linux discovers whichever unit actually holds the port via a `/proc/<pid>/cgroup` walk and compares that discovery against the expected unit; macOS only checks whether its one hard-coded expected job (`dev.ocp.proxy`, gui-domain only) is the port's holder, and cannot identify an unexpected job if that check fails — a root-owned `dev.ocp.proxy` LaunchDaemon hits a permanent refusal there today (issue #290). The working-tree comparison that distinguishes a second local OCP checkout from the production install (issue #254) is Linux-only (`/proc/<pid>/cwd` has no macOS equivalent), and the darwin branch is exercised nowhere in this repo's CI (Linux-only runners) — verified only live, read-only, against a real host. See [docs/upgrading.md § Restart target resolution](docs/upgrading.md#restart-target-resolution). |
+| `scripts/lib/start-sh.mjs` | Builds the standalone `start.sh` launcher `setup.mjs` writes (issue #246) — extracted so this logic can be driven by injected fake binaries in tests, since `setup.mjs` itself must never be executed by the test suite. Two distinct port checks live here, each with its own Linux/macOS split, and they are not symmetric with each other: `start.sh`'s own nohup-gating check (`darwinListeningCheck`/`nonDarwinListeningCheck`) uses absolute-path `lsof`/`netstat` plus a `netstat` cross-check for `lsof`'s privilege-gap ambiguity on macOS (a restricted `PATH`, e.g. a launchd job's default environment, can omit `/usr/sbin` entirely), and a bare, non-absolute-path `lsof` on Linux, deliberately; the separate post-install bind check (`buildBindCheckCommand`) uses absolute-path `lsof` only — no `netstat` cross-check — on macOS, and a bare `ss -tlnp` on Linux. |
 | `.claude/skills/` | Project-specific Claude Code skills. |
 | `ocp-plugin/` | OpenClaw gateway plugin (optional installation). |
 | `docs/lan-mode.md` | LAN & multi-user operations manual (server/client setup, keys, quotas, anonymous access, security model). |
@@ -572,6 +758,8 @@ Top-level files a contributor or operator may need to know:
 - **Localhost by default** — binds to `127.0.0.1`; set `CLAUDE_BIND=0.0.0.0` to enable LAN access
 - **3-tier auth** — `none` (trusted network), `shared` (single key), `multi` (per-user keys with usage tracking)
 - **Timing-safe key comparison** — prevents timing attacks on API keys and admin keys
+- **Cross-origin requests refused** — a request carrying an `Origin` header outside the loopback/private-range allowlist is rejected `403` on any method except `GET`/`HEAD`, before auth and before routing. Browsers always send `Origin` cross-origin, so this closes the ordinary path by which a web page you merely *visit* could drive the proxy — which, with the default tool set, means running commands as you. **It does not close DNS rebinding**, which produces a genuinely same-origin request that no `Origin` check can distinguish; see [ADR 0019](./docs/adr/0019-inbound-origin-gate.md) § "What this does not do". Same-origin requests are admitted by comparing `Origin` to `Host`, so reaching the dashboard by hostname, `[::1]`, a Tailscale address or through a TLS proxy keeps working. It does **not** wall off a page served from an origin the allowlist admits — any other loopback port, or any host on your LAN. Clients that send no `Origin` (curl, the OpenAI SDKs, `ocp-connect`) are unaffected and need no change. See [ADR 0019](./docs/adr/0019-inbound-origin-gate.md)
+- **The system prompt is not in argv** — it is written to a `0600` temp file and passed as `--system-prompt-file`, because argv is world-readable on Linux (`/proc/<pid>/cmdline` is mode `-r--r--r--`, and a default `/proc` mount carries no `hidepid`). Before this, any local account on the host could read every system prompt the proxy handled — the client's `system` messages plus `CLAUDE_SYSTEM_PROMPT` — for the lifetime of each request. The conversation already went over **stdin** and the OAuth token over the child's **env** (`/proc/<pid>/environ` is `-r--------`), so this was the one sensitive channel still in the open. The file is removed when the turn ends; a hard kill of the proxy can leave one behind, which at `0600` is litter rather than a leak.
 - **Admin-only key management** — creating, listing, and revoking keys requires the admin key
 - **Public endpoints** — `/health` and `/dashboard` are always accessible without auth
 - **No API keys needed** — authentication goes through Claude CLI's OAuth session
@@ -582,13 +770,14 @@ Top-level files a contributor or operator may need to know:
 
 OCP runs under a small set of binding documents so contributions stay aligned with what `cli.js` actually does, not what an LLM thinks it does:
 
-- **[`ALIGNMENT.md`](./ALIGNMENT.md)** — the constitution. Every endpoint OCP exposes must correspond to something `cli.js` actually does, with a line-number citation. Background in [ADR 0002](./docs/adr/0002-alignment-constitution.md).
+- **[`ALIGNMENT.md`](./ALIGNMENT.md)** — the constitution. Every Class A endpoint (the `cli.js`-mirror surface) must correspond to something `cli.js` actually does, with a line-number citation. Class B endpoints — OCP's OpenAI-compatible and administrative surface, where `cli.js` is not the wire authority — cite OpenAI's specification or their authorizing ADR instead. Background in [ADR 0002](./docs/adr/0002-alignment-constitution.md) and [ADR 0006](./docs/adr/0006-openai-shim-scope.md).
 - **[`.github/workflows/alignment.yml`](./.github/workflows/alignment.yml)** — CI guardrail. Greps `server.mjs` for known-hallucinated tokens and fails the build on any hit. Not suppressible without an `ALIGNMENT.md` amendment PR.
 - **[`AGENTS.md`](./AGENTS.md)** — guidelines any AI coding agent (Claude Code / Cursor / Copilot / Codex / Gemini) should read before touching this repo.
+- **[`docs/governance/b2-response-keys.json`](./docs/governance/b2-response-keys.json)** — a per-release record of every grandfathered Class B.2 endpoint's response key set, taken from the wire rather than from prose, and enforced by `npm test`. Adding a field to `/health`, `/status`, `/cache/stats` or any other B.2 response fails the suite until the snapshot is updated and the addition is authorized under [ADR 0012](./docs/adr/0012-additive-fields-on-grandfathered-b2.md). Replaces the CHANGELOG grep that used to serve this role; see [ADR 0012](./docs/adr/0012-additive-fields-on-grandfathered-b2.md) and `CLAUDE.md` § `governance_audits`.
 - **[`models.json`](./models.json)** — single source of truth for the model registry. See [ADR 0003](./docs/adr/0003-models-json-spot.md).
 - **[`docs/adr/`](./docs/adr/)** — architecture decision records explaining why current structure exists.
 
-If you want to contribute: read `ALIGNMENT.md` first, search `cli.js` for the operation you're proposing, and cite the line number in your PR.
+If you want to contribute: read `ALIGNMENT.md` first, then classify the change before writing anything — Class A (the `cli.js`-mirror surface) needs a `cli.js:NNNN` line citation; Class B.1 (`/v1/chat/completions`, `/v1/models`) needs the relevant OpenAI specification section plus ADR 0006; Class B.2 (`/health`, `/dashboard`, `/logs`, `/status`, `/settings`, `/api/keys*`, `/api/usage`, `/cache*`) needs the endpoint's authorizing ADR. See `CLAUDE.md` § "Classify the change first" for the full table.
 
 ## Support OCP
 

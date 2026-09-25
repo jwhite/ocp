@@ -22,7 +22,7 @@ OCP has two roles: **Server** (runs the proxy, needs Claude CLI) and **Client** 
 
 **Prerequisites:**
 - macOS or Linux (Windows is not supported — `setup.mjs` installs launchd / systemd auto-start)
-- Node.js 22.5+ (Node 23+ recommended — `node:sqlite` is fully stable without flags from 23.0; on 22.5–22.x it works behind `--experimental-sqlite`)
+- Node.js 22.13+ — `keys.mjs` imports `node:sqlite` at module load, and Node removed that module's `--experimental-sqlite` requirement in **v22.13.0** and **v23.4.0** (nodejs.org/api/sqlite.html § History) — two lines, two points, so **23.0–23.3 are excluded too**. Below those the proxy cannot start, because nothing on the launch path passes the flag. Node 24+ is what CI and the reference fleet run.
 - `git`
 - [Claude CLI](https://docs.anthropic.com/en/docs/claude-cli) — install and authenticate:
   ```bash
@@ -78,7 +78,7 @@ Run `ocp lan` to see your IP and ready-to-share instructions.
 **Verify:**
 ```bash
 curl http://127.0.0.1:3456/v1/models
-# Returns: claude-opus-4-8, claude-opus-4-7, claude-opus-4-6, claude-sonnet-5, claude-sonnet-4-6, claude-haiku-4-5-20251001
+# Returns: claude-opus-5, claude-opus-4-8, claude-opus-4-7, claude-opus-4-6, claude-sonnet-5, claude-sonnet-4-6, claude-haiku-4-5-20251001
 ```
 
 ### Headless install notes
@@ -110,11 +110,11 @@ as an OpenAI-compatible API for local IDEs.
 Please follow https://github.com/dtzp555-max/ocp/blob/main/README.md
 §Quickstart (single-machine install):
 
-1. Verify prerequisites: macOS or Linux, Node.js 22.5+, git, Claude CLI
+1. Verify prerequisites: macOS or Linux, Node.js 22.13+ or 23.4+, git, Claude CLI
    installed and logged in (`claude auth status`). Install missing pieces
    using my system's package manager.
 2. git clone the repo, cd in, and run `node setup.mjs`.
-3. Verify with `curl http://127.0.0.1:3456/v1/models` (should list 6 models).
+3. Verify with `curl http://127.0.0.1:3456/v1/models` (should list 7 models).
 4. Add `export OPENAI_BASE_URL=http://127.0.0.1:3456/v1` to my shell rc.
 5. Tell me to reload my shell and try a tool like Cline / Continue / Cursor.
 
@@ -133,7 +133,7 @@ Please follow https://github.com/dtzp555-max/ocp/blob/main/docs/lan-mode.md
 "Server Setup" → "LAN mode" path:
 
 1. Verify prerequisites: macOS or Linux (Windows not supported), Node.js
-   22.5+, git, Claude CLI installed and authenticated.
+   22.13+ (or 23.4+), git, Claude CLI installed and authenticated.
 2. Generate a strong admin key with `openssl rand -base64 32`. Save it —
    I'll need it to manage per-user keys later.
 3. git clone https://github.com/dtzp555-max/ocp.git && cd ocp
@@ -141,7 +141,7 @@ Please follow https://github.com/dtzp555-max/ocp/blob/main/docs/lan-mode.md
 5. Add OCP_ADMIN_KEY to my shell rc (~/.zshrc or ~/.bashrc).
 6. Run `ocp lan` to show me the LAN IP and connect command.
 7. Optionally create example keys: `ocp keys add laptop`, `ocp keys add tablet`.
-8. Verify: `curl http://127.0.0.1:3456/v1/models` returns 6 models.
+8. Verify: `curl http://127.0.0.1:3456/v1/models` returns 7 models.
 
 Tell me each step before running it. On error, diagnose before retrying.
 ```
@@ -163,7 +163,7 @@ Please follow https://github.com/dtzp555-max/ocp/blob/main/docs/lan-mode.md
      chmod +x ocp-connect
 2. Run `./ocp-connect <SERVER_IP>` (add `--key <KEY>` if you have one).
 3. Follow any IDE-specific manual hints it prints.
-4. Verify: `curl http://<SERVER_IP>:3456/v1/models` returns 6 models.
+4. Verify: `curl http://<SERVER_IP>:3456/v1/models` returns 7 models.
 5. Tell me to reload my shell + restart any IDE that was already running.
 
 Don't auto-retry on error. Tell me the failure mode first.
@@ -216,7 +216,7 @@ OCP Connect v1.3.0
     (set by admin via PROXY_ANONYMOUS_KEY; see issue #12 §14 Path A)
 
   Testing API access...
-  ✓ API accessible (6 models available)
+  ✓ API accessible (7 models available)
 
   Shell config:
     ✓ .bashrc
@@ -246,6 +246,7 @@ OCP Connect v1.3.0
   ✓ OpenClaw configured
     Provider: ocp
     Models:
+      • ocp/claude-opus-5
       • ocp/claude-opus-4-8
       • ocp/claude-opus-4-7
       • ocp/claude-opus-4-6
@@ -317,11 +318,11 @@ ocp keys revoke son-ipad   # Revoke a key
 **Sharing with family / a team — honest limits.** You *can* share OCP on a LAN, but be clear about what the auth modes do and don't give you:
 
 - The per-key modes (`shared` / `multi`) give per-key **usage tracking, quotas, and cache separation** — useful for seeing who used what and capping budgets.
-- They do **not** give a **security isolation boundary**. The spawned `claude` runs with the **operator's filesystem access** and is *not* sandboxed per key. **Only share with people you fully trust, on a trusted network.**
+- They do **not** give a **security isolation boundary**. In `multi` mode the spawned `claude` is given `--tools ""` (an empty built-in tool schema), so a guest prompt is not offered Bash/Read/Write at all — but the process still runs as the operator's user with the operator's filesystem access and credentials, and is *not* sandboxed per key. An empty tool schema is a **narrower attack surface, not a boundary**. **Only share with people you fully trust, on a trusted network.**
 - For simple trusted family sharing, the easiest setup is a single shared **anonymous key** (see [Anonymous Access](#anonymous-access-optional)) — no per-person separation, same trust assumption.
 - **Account terms and ToS — read before sharing with others.** Claude Pro/Max are *per-user* accounts. Pooling a single subscription across **multiple distinct people** may violate Anthropic's Consumer Terms of Service and risk account suspension by the abuse classifier. The defensible framing is **"one person, your own devices"** — sharing with friends or a team is not. OCP does not change your account terms, and whether any particular sharing setup complies with the ToS is the account holder's responsibility. Review Anthropic's Usage Policy before extending access to other people.
 
-**Real per-user isolation (sandboxed, multi-tenant-safe) is planned for after 2026-06-15** — per-key ephemeral home + tool lockdown + an OS sandbox. Until then, treat a multi-user OCP as a *trusted-group convenience*, not a security boundary. (This is also why `CLAUDE_TUI_MODE` is single-user-only — see [Subscription-pool (TUI) mode](tui-mode.md#subscription-pool-tui-mode).)
+**Real per-user isolation (sandboxed, multi-tenant-safe) is still not implemented.** ADR 0007 lists three requirements: tool lockdown, a per-key ephemeral `HOME`, and an OS sandbox. **The first one now holds** for the `-p` path (`--tools ""`); the other two do not. One of three is not a boundary — the conclusion below is unchanged by it. Treat a multi-user OCP as a *trusted-group convenience*, not a security boundary. (This is also why `CLAUDE_TUI_MODE` is single-user-only — see [Subscription-pool (TUI) mode](tui-mode.md#subscription-pool-tui-mode).)
 
 ## Anonymous Access (optional)
 

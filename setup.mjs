@@ -3,8 +3,10 @@
  * OCP (Open Claude Proxy) setup
  *
  * Automatically configures OpenClaw to use Claude CLI as a model provider.
- * Run: node setup.mjs [--port N] [--default-model opus|sonnet|haiku] [--dry-run]
+ * Run: node setup.mjs [--port N] [--default-model opus|sonnet|haiku] [--dry-run] [--reconfigure-only]
  *      (default port = DEFAULT_PORT from lib/constants.mjs)
+ *      --reconfigure-only: write the service unit/plist but do not enable-at-boot or start it
+ *        now (used by `ocp update`'s reconfigure phase; see scripts/lib/service-mode.mjs)
  *
  * What it does:
  *   1. Verifies claude CLI is installed and authenticated
@@ -13,13 +15,17 @@
  *   4. Creates start.sh for easy launch
  *   5. Optionally starts the proxy
  */
-import { readFileSync, writeFileSync, existsSync, mkdirSync, unlinkSync, readdirSync, chmodSync } from "node:fs";
-import { mergePlistEnv, mergeSystemdEnv } from "./scripts/lib/plist-merge.mjs";
+import { readFileSync, writeFileSync, existsSync, mkdirSync, readdirSync } from "node:fs";
+import { resolveServicePlan } from "./scripts/lib/service-mode.mjs";
+import { installAutoStart } from "./scripts/lib/install-autostart.mjs";
+import { buildStartSh, classifyBindCheck } from "./scripts/lib/start-sh.mjs";
+import { supportsUnflaggedSqlite, ENGINES_NODE } from "./scripts/lib/node-floor.mjs";
 import { execSync } from "node:child_process";
 import { join, dirname } from "node:path";
 import { homedir } from "node:os";
 import { fileURLToPath } from "node:url";
 import { DEFAULT_PORT } from "./lib/constants.mjs";
+import { scrubInboundAuthEnv } from "./lib/spawn-auth.mjs";
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const HOME = homedir();
@@ -38,6 +44,16 @@ const PORT = parseInt(opt("port", String(DEFAULT_PORT)), 10);
 const DEFAULT_MODEL = opt("default-model", "opus"); // opus | sonnet | haiku
 const DRY_RUN = flag("dry-run");
 const SKIP_START = flag("no-start");
+// --reconfigure-only (issue #226): write the service unit / plist, but never enable-at-boot
+// or start-now. For use by scripts/upgrade.mjs's phase 4 ("reconfigure"), so an upgrade's
+// installer step stops performing phase 5's job (starting the service) — see
+// scripts/lib/service-mode.mjs for the full reasoning. Not used on a first install: that path
+// (scripts/doctor.mjs's fresh_install ai_executable) invokes `node setup.mjs` bare, and must
+// keep enabling + starting — that IS a first install's job.
+// NOT parsed as a bare `flag()` const here like the others above: the parse itself is folded
+// into scripts/lib/service-mode.mjs's resolveServicePlan(args, platform) (called below, once
+// `platform` is known), so the argv-to-behavior path is one tested function rather than a
+// setup.mjs-local assignment that no test can reach.
 const PROVIDER_NAME = opt("provider-name", "claude-local");
 const BIND_ADDRESS = opt("bind", "127.0.0.1");
 const AUTH_MODE_CONFIG = opt("auth-mode", "none");
@@ -52,7 +68,8 @@ if (process.env.CLAUDE_BIN) {
   CLAUDE_BIN_INJECT = process.env.CLAUDE_BIN;
 } else {
   try {
-    const detected = execSync("which claude 2>/dev/null", { encoding: "utf-8" }).trim();
+    const detected = execSync("which claude 2>/dev/null",
+      { encoding: "utf-8", env: scrubInboundAuthEnv({ ...process.env }).env }).trim();
     if (detected && existsSync(detected)) {
       CLAUDE_BIN_INJECT = detected;
     }
@@ -66,10 +83,6 @@ const OCP_ADMIN_KEY_INJECT = process.env.OCP_ADMIN_KEY || null;
 const PROXY_ANON_KEY_INJECT = process.env.PROXY_ANONYMOUS_KEY || null;
 
 // ── Inject-value helpers ─────────────────────────────────────────────────
-// Escape a value for safe inclusion in a plist <string>…</string> body.
-function xmlEscape(v) {
-  return String(v).replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;").replace(/'/g, "&apos;");
-}
 // Validate an injected service value: no control chars (a newline would inject a
 // rogue systemd Environment= directive; other control chars corrupt the unit/plist).
 // Spaces are allowed — filesystem paths (CLAUDE_BIN) may legitimately contain them.
@@ -127,14 +140,25 @@ function writeJSON(path, data) {
 // ── Step 1: Verify prerequisites ────────────────────────────────────────
 console.log("\n🔍 Checking prerequisites...\n");
 
-// Check node version
-const nodeVer = parseInt(process.versions.node.split(".")[0], 10);
-if (nodeVer < 18) fail(`Node.js >= 18 required (found ${process.versions.node})`);
+// Check node version. The gate is "can this Node load node:sqlite unflagged", NOT a major-only
+// floor: keys.mjs imports node:sqlite at module load and server.mjs imports keys.mjs at module
+// load, so a Node that needs --experimental-sqlite cannot start the proxy at all — and nothing
+// on any launch path passes it. This used to read `< 18`, which passed 18.x/20.x/22.0-22.12 and
+// deferred the real failure to first boot, as an opaque node:sqlite error rather than a
+// prerequisite one. A single lower bound cannot express it either: 23.0-23.3 still need the flag.
+if (!supportsUnflaggedSqlite(process.versions.node)) {
+  fail(`Node.js ${ENGINES_NODE} required (found ${process.versions.node}) — OCP loads node:sqlite `
+     + `at startup and this Node still needs --experimental-sqlite, which no launch path passes`);
+}
 log(`Node.js ${process.versions.node}`);
 
 // Check claude CLI
 try {
-  const ver = execSync("claude --version 2>/dev/null", { encoding: "utf-8" }).trim();
+  // #328: this one had no `env` option at all, so it inherited everything. `--version` reads no
+  // prompt, so it is the least exposed of the spawns — scrubbed anyway, because "which spawns are
+  // safe to leak to" is not a judgement anyone should have to re-make at each call site.
+  const ver = execSync("claude --version 2>/dev/null",
+    { encoding: "utf-8", env: scrubInboundAuthEnv({ ...process.env }).env }).trim();
   log(`Claude CLI: ${ver}`);
 } catch {
   fail("Claude CLI not found. Install: https://docs.anthropic.com/en/docs/claude-code");
@@ -152,7 +176,13 @@ if (process.env.OCP_SKIP_AUTH_TEST === "1") {
     const out = execSync('claude -p --output-format text --no-session-persistence -- "ping"', {
       encoding: "utf-8",
       timeout: 30000,
-      env: { ...process.env, CLAUDECODE: undefined, ANTHROPIC_API_KEY: undefined, ANTHROPIC_BASE_URL: undefined, ANTHROPIC_AUTH_TOKEN: undefined },
+      // #328: the FOURTH hand-rolled copy of the four-name denylist lived here, and it leaked all
+      // three inbound secrets to the child. Lower severity than the request path — this child's
+      // prompt is the literal "ping", so it never reads attacker-controlled text — but it is
+      // reachable from `ocp update` (scripts/upgrade.mjs runs `setup.mjs --reconfigure-only`, and
+      // the probe is gated only on OCP_SKIP_AUTH_TEST), and leaving it is exactly the
+      // "denylist you must remember to extend" failure this fix exists to end.
+      env: scrubInboundAuthEnv({ ...process.env, CLAUDECODE: undefined, ANTHROPIC_API_KEY: undefined, ANTHROPIC_BASE_URL: undefined, ANTHROPIC_AUTH_TOKEN: undefined }).env,
     }).trim();
     if (out.length > 0) {
       log(`Claude CLI authenticated (test response: "${out.slice(0, 40)}...")`);
@@ -278,19 +308,11 @@ const serverPath = join(__dirname, "server.mjs");
 const logDir = join(OPENCLAW_DIR, "logs");
 if (!existsSync(logDir)) mkdirSync(logDir, { recursive: true });
 
-const startSh = `#!/bin/bash
-# Start OCP (Open Claude Proxy) if not already running
-PORT=\${CLAUDE_PROXY_PORT:-${PORT}}
-if ! lsof -i :\$PORT -sTCP:LISTEN &>/dev/null; then
-  unset CLAUDECODE
-  nohup node "${serverPath}" \\
-    >> "${logDir}/claude-proxy.log" \\
-    2>> "${logDir}/claude-proxy.err.log" &
-  echo "claude-proxy started on port \$PORT (pid $!)"
-else
-  echo "claude-proxy already running on port \$PORT"
-fi
-`;
+// issue #246: the port-liveness check (bare `lsof`, gates whether a second server.mjs gets
+// nohup'd) is extracted into scripts/lib/start-sh.mjs's buildStartSh() so it can be driven
+// by injected fake lsof/netstat binaries in tests -- see that file's header for the full
+// defect writeup and the darwin/non-darwin scope decision.
+const startSh = buildStartSh({ port: PORT, serverPath, logDir });
 
 const startPath = join(__dirname, "start.sh");
 if (!DRY_RUN) {
@@ -366,163 +388,33 @@ if (DRY_RUN) {
 }
 
 if (!DRY_RUN) {
-  console.log("\n🔄 Installing auto-start on login...\n");
-
   const platform = process.platform;
-  // Use stable symlink path instead of versioned Cellar path (e.g. /opt/homebrew/opt/node/bin/node
-  // instead of /opt/homebrew/Cellar/node/25.8.0/bin/node) so the plist survives node upgrades.
-  let nodeBin = process.execPath;
-  if (platform === "darwin" && nodeBin.includes("/Cellar/")) {
-    const stable = nodeBin.replace(/\/Cellar\/[^/]+\/[^/]+\//, "/opt/");
-    if (existsSync(stable)) {
-      nodeBin = stable;
-      log(`Using stable node path: ${nodeBin}`);
-    }
-  }
+  // Single tested seam bridging argv → behavior (see scripts/lib/service-mode.mjs). Computed
+  // once here (platform is now known) and used both by installAutoStart() below and by Step
+  // 8's verification gate.
+  const servicePlan = resolveServicePlan(args, platform);
 
-  // Ensure logs dir exists
-  const logsDir = join(OPENCLAW_DIR, "logs");
-  if (!existsSync(logsDir)) mkdirSync(logsDir, { recursive: true });
-
-  // Use neutral service names to avoid OpenClaw gateway's extra-service detection.
-  // OpenClaw scans LaunchAgent plists and systemd units for "openclaw" / "clawdbot"
-  // markers and flags them as conflicting gateway-like services. Using "dev.ocp.*"
-  // and "ocp-proxy" keeps the proxy invisible to that heuristic.
-  const OCP_HOME = join(HOME, ".ocp");
-  const ocpLogsDir = join(OCP_HOME, "logs");
-  // mode 0700: with `recursive`, this call can create ~/.ocp ITSELF on a fresh install, and
-  // without an explicit mode that parent lands at the umask default (world-listable 0755).
-  if (!existsSync(ocpLogsDir)) mkdirSync(ocpLogsDir, { recursive: true, mode: 0o700 });
-
-  // Uninstall legacy service names if present (upgrade path)
-  if (platform === "darwin") {
-    const legacyPlist = join(HOME, "Library", "LaunchAgents", "ai.openclaw.proxy.plist");
-    if (existsSync(legacyPlist)) {
-      try { execSync(`launchctl bootout gui/$(id -u) "${legacyPlist}" 2>/dev/null`); } catch { /* ignore */ }
-      try { unlinkSync(legacyPlist); } catch { /* ignore */ }
-      log(`Removed legacy plist: ai.openclaw.proxy`);
-    }
-  } else if (platform === "linux") {
-    const legacyService = join(HOME, ".config", "systemd", "user", "openclaw-proxy.service");
-    if (existsSync(legacyService)) {
-      try { execSync(`systemctl --user stop openclaw-proxy 2>/dev/null`); } catch { /* ignore */ }
-      try { execSync(`systemctl --user disable openclaw-proxy 2>/dev/null`); } catch { /* ignore */ }
-      try { unlinkSync(legacyService); } catch { /* ignore */ }
-      try { execSync(`systemctl --user daemon-reload`); } catch { /* ignore */ }
-      log(`Removed legacy systemd service: openclaw-proxy`);
-    }
-  }
-
-  if (platform === "darwin") {
-    // macOS: launchd
-    const plistDir = join(HOME, "Library", "LaunchAgents");
-    if (!existsSync(plistDir)) mkdirSync(plistDir, { recursive: true });
-
-    const plistPath = join(plistDir, "dev.ocp.proxy.plist");
-    const logPath = join(ocpLogsDir, "proxy.log");
-
-    const plistXml = `<?xml version="1.0" encoding="UTF-8"?>
-<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
-<plist version="1.0">
-<dict>
-  <key>Label</key>
-  <string>dev.ocp.proxy</string>
-  <key>ProgramArguments</key>
-  <array>
-    <string>${nodeBin}</string>
-    <string>${serverPath}</string>
-  </array>
-  <key>EnvironmentVariables</key>
-  <dict>
-    <key>CLAUDE_PROXY_PORT</key>
-    <string>${xmlEscape(PORT)}</string>
-    <key>CLAUDE_BIND</key>
-    <string>${xmlEscape(BIND_ADDRESS)}</string>
-    <key>CLAUDE_AUTH_MODE</key>
-    <string>${xmlEscape(AUTH_MODE_CONFIG)}</string>${CLAUDE_BIN_INJECT ? `
-    <key>CLAUDE_BIN</key>
-    <string>${xmlEscape(CLAUDE_BIN_INJECT)}</string>` : ""}${OCP_ADMIN_KEY_INJECT ? `
-    <key>OCP_ADMIN_KEY</key>
-    <string>${xmlEscape(OCP_ADMIN_KEY_INJECT)}</string>` : ""}${PROXY_ANON_KEY_INJECT ? `
-    <key>PROXY_ANONYMOUS_KEY</key>
-    <string>${xmlEscape(PROXY_ANON_KEY_INJECT)}</string>` : ""}
-  </dict>
-  <key>RunAtLoad</key>
-  <true/>
-  <key>KeepAlive</key>
-  <true/>
-  <key>StandardOutPath</key>
-  <string>${logPath}</string>
-  <key>StandardErrorPath</key>
-  <string>${logPath}</string>
-</dict>
-</plist>
-`;
-
-    const existingPlist = existsSync(plistPath) ? readFileSync(plistPath, "utf8") : null;
-    const finalPlistXml = mergePlistEnv(existingPlist, plistXml);
-    writeFileSync(plistPath, finalPlistXml);
-    chmodSync(plistPath, 0o600);
-    if (existingPlist && finalPlistXml !== plistXml) {
-      log(`Plist written: ${plistPath} (mode 600, preserved user env vars)`);
-    } else {
-      log(`Plist written: ${plistPath} (mode 600)`);
-    }
-
-    // Bootout first (in case it was already loaded) then bootstrap
-    try { execSync(`launchctl bootout gui/$(id -u) "${plistPath}" 2>/dev/null`); } catch { /* ignore */ }
-    execSync(`launchctl bootstrap gui/$(id -u) "${plistPath}"`);
-    log(`launchctl loaded dev.ocp.proxy`);
-
-  } else if (platform === "linux") {
-    // Linux: systemd user service
-    const systemdDir = join(HOME, ".config", "systemd", "user");
-    if (!existsSync(systemdDir)) mkdirSync(systemdDir, { recursive: true });
-
-    const servicePath = join(systemdDir, "ocp-proxy.service");
-    const logPath = join(ocpLogsDir, "proxy.log");
-
-    const serviceUnit = `[Unit]
-Description=OCP — Open Claude Proxy
-After=network.target
-
-[Service]
-ExecStart=${nodeBin} ${serverPath}
-Environment=CLAUDE_PROXY_PORT=${PORT}
-Environment=CLAUDE_BIND=${BIND_ADDRESS}
-Environment=CLAUDE_AUTH_MODE=${AUTH_MODE_CONFIG}${CLAUDE_BIN_INJECT ? `\nEnvironment=CLAUDE_BIN=${CLAUDE_BIN_INJECT}` : ""}${OCP_ADMIN_KEY_INJECT ? `\nEnvironment=OCP_ADMIN_KEY=${OCP_ADMIN_KEY_INJECT}` : ""}${PROXY_ANON_KEY_INJECT ? `\nEnvironment=PROXY_ANONYMOUS_KEY=${PROXY_ANON_KEY_INJECT}` : ""}
-Restart=always
-RestartSec=5
-StandardOutput=append:${logPath}
-StandardError=append:${logPath}
-
-[Install]
-WantedBy=default.target
-`;
-
-    const existingService = existsSync(servicePath) ? readFileSync(servicePath, "utf8") : null;
-    const finalServiceUnit = mergeSystemdEnv(existingService, serviceUnit);
-    writeFileSync(servicePath, finalServiceUnit);
-    chmodSync(servicePath, 0o600);
-    if (existingService && finalServiceUnit !== serviceUnit) {
-      log(`Service file written: ${servicePath} (mode 600, preserved user env vars)`);
-    } else {
-      log(`Service file written: ${servicePath} (mode 600)`);
-    }
-
-    execSync(`systemctl --user daemon-reload`);
-    execSync(`systemctl --user enable ocp-proxy`);
-    execSync(`systemctl --user start ocp-proxy`);
-    log(`systemd user service enabled and started`);
-
-  } else {
-    warn(`Auto-start not supported on ${platform} — start manually with: bash ${startPath}`);
-  }
-
-  console.log("\n✅ Auto-start installed — proxy will start automatically on login\n");
+  // Step 7 (auto-start install: legacy-unit migration, plist/unit write, enable/start/
+  // bootstrap per servicePlan) lives in scripts/lib/install-autostart.mjs — extracted so it
+  // can be called with injected run/fs functions in tests. See that module's header comment
+  // for why (issue #226 review: a prior source-text-assertion approach here tested
+  // co-location, not containment, and a review mutation proved it — AGENTS.md's "Testing
+  // discipline: what counts as a test" section, not its server.mjs-specific section, is the
+  // one this had to answer to).
+  installAutoStart({
+    platform,
+    servicePlan,
+    paths: { HOME, OPENCLAW_DIR, serverPath, startPath },
+    config: { PORT, BIND_ADDRESS, AUTH_MODE_CONFIG, CLAUDE_BIN_INJECT, OCP_ADMIN_KEY_INJECT, PROXY_ANON_KEY_INJECT },
+    log,
+    warn,
+  });
 
   // ── Step 8: Post-install health verification ───────────────────────────
-  if (!SKIP_START) {
+  // Skipped under --reconfigure-only too: nothing was started above, so there is nothing
+  // yet to verify — the upgrade flow's own post-flight phase (phase 6) checks the real
+  // post-restart state after phase 5 actually restarts the service.
+  if (!SKIP_START && !servicePlan.reconfigureOnly) {
     console.log("⏳ Waiting for server to bind...\n");
     await new Promise(r => setTimeout(r, 3000));
 
@@ -540,15 +432,32 @@ WantedBy=default.target
         console.log(`    version:  ${body.version ?? "unknown"}`);
         console.log(`    authMode: ${body.authMode ?? "unknown"}`);
 
-        // Verify bind socket
+        // Verify bind socket. issue #246 (second half): classifyBindCheck() builds the same
+        // absolute-path-preferred lsof/ss command as before (see scripts/lib/start-sh.mjs's
+        // header for why this call site stays absolute-path-only, no netstat cross-check),
+        // but never redirects the underlying command's own stderr to /dev/null, and
+        // distinguishes "could not run" (a real tool-execution fault) from "ran, found
+        // nothing" (unchanged -- stays silent). The pre-fix body's bare `catch {}` discarded
+        // both identically. Cosmetic only: `verified` below is set true unconditionally
+        // regardless of this block's outcome -- the HTTP health check above already
+        // confirmed the server is up. See classifyBindCheck()'s own header for the full
+        // trace of why this stays a diagnostic line, not a gate.
+        //
+        // Independent review round 1 (LOW-1): classifyBindCheck() itself funnels every
+        // expected failure into a returned `kind` rather than throwing, so this inner
+        // try/catch is provably unreachable under normal use today -- but it costs nothing to
+        // keep, and it means an unforeseen future exception here can never silently skip
+        // `verified = true` below, which would misreport a genuinely healthy server as
+        // "did not respond" and exit 1. Insurance against this cosmetic diagnostic ever
+        // becoming load-bearing by accident, not a response to a live defect.
         try {
-          const bindCheck = process.platform === "linux"
-            ? execSync(`ss -tlnp 2>/dev/null | grep ':${PORT}'`, { encoding: "utf-8" }).trim()
-            : execSync(`lsof -nP -iTCP:${PORT} -sTCP:LISTEN 2>/dev/null`, { encoding: "utf-8" }).trim();
-          if (bindCheck) {
-            console.log(`    bind:     ${bindCheck.split("\n")[0]}`);
+          const bindCheck = classifyBindCheck({ port: PORT, platform: process.platform });
+          if (bindCheck.kind === "found") {
+            console.log(`    bind:     ${bindCheck.line}`);
+          } else if (bindCheck.kind === "could-not-run") {
+            warn(`bind check could not run (${bindCheck.detail}) — cosmetic only, the health check above already confirmed the server is up`);
           }
-        } catch { /* bind check is best-effort */ }
+        } catch { /* insurance only -- see comment above; classifyBindCheck() should never reach here */ }
 
         verified = true;
       } else {

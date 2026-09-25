@@ -129,10 +129,62 @@ provider = {
 # re-trip it. Family prefixes classify any versioned ID correctly with no per-model
 # edit. (ADR 0003: models.json is the SPOT for model existence; /v1/models does not
 # expose reasoning/maxTokens, so family classification stays here.)
+# maxTokens values are the floor of the CLI registry's max_output_tokens.default over the
+# family members CURRENTLY IN models.json (opus 64000; sonnet 32000, because sonnet-4-6 is
+# 32000 while sonnet-5 is 64000; haiku 32000) — NOT over the whole registry family. The
+# registry also holds claude-opus-4-0 / -4-5 at 32000, which this opus row would over-advertise
+# 2x. What keeps that unreachable is NOT "the ids come from models.json" — the ids reaching
+# get_model_meta have two sources that are not this checkout: /v1/models is fetched from a
+# user-supplied base_url, so it is the REMOTE server's models.json (possibly a different OCP
+# version or a fork), and on a JSON parse failure the ids come from the hardcoded list a few
+# lines above instead. The invariant that actually holds is that no released OCP has ever
+# served a legacy opus id. Adding one to models.json breaks it and this row must drop to 32000.
+# Family prefixes cannot distinguish versions, so a floor is used deliberately:
+# under-advertising caps a client lower than the model allows, which is safe, whereas
+# over-advertising would promise capacity a member of the family does not have.
+# models.json is authoritative per ADR 0003; this table only exists because /v1/models does
+# not expose maxTokens.
+# Issue #309. Two columns here are per-MODEL, not per-family, and the table used to assume both
+# were per-family:
+#
+#   - contextWindow was not in this table at all; the write loop below hardcoded 200000. After
+#     #213/#307, models.json declares claude-opus-5 / -4-8 / -4-7 and claude-sonnet-5 at a native
+#     1M, so that literal under-declared four of the seven by 5x.
+#   - maxTokens WAS here, keyed on family. "claude-sonnet" -> 32000 was correct while
+#     claude-sonnet-4-6 was the only sonnet; claude-sonnet-5 is 64000, so the family key silently
+#     halved it. Not named in #309 — found by diffing this classifier's output against models.json
+#     model by model, which is what the regression test below now does on every run.
+#
+# A family-prefix table cannot express this on its own: claude-opus-5 (1M) and claude-opus-4-6
+# (200k) share the "claude-opus" prefix. What makes it work is the longest-prefix-wins ordering
+# get_model_meta() already had — specific ids are simply longer keys, so they win over their own
+# family without any new matching logic. #309 suggested "extend get_model_meta with a
+# context-window column"; that is right only together with this ordering, which is why the
+# specific rows exist rather than a fourth family row.
+#
+# The family rows keep contextWindow 200000 deliberately, as the conservative floor: this file's
+# own established rule (see get_model_meta's fallback comment) is that under-advertising caps a
+# client lower than the model allows, which is safe, while over-advertising promises capacity
+# that does not exist. So a window is raised only for an id verified against models.json, and a
+# future model that lands here unlisted inherits the floor rather than a guess.
+#
+# `name` is deliberately unchanged: each specific row repeats its family's display name, so the
+# only thing this change alters in what OpenClaw receives is the two numeric columns.
 model_meta = {
-    "claude-opus": {"name": "Claude Opus (OCP)", "reasoning": True, "maxTokens": 16384},
-    "claude-sonnet": {"name": "Claude Sonnet (OCP)", "reasoning": True, "maxTokens": 16384},
-    "claude-haiku": {"name": "Claude Haiku (OCP)", "reasoning": False, "maxTokens": 8192},
+    # Family defaults — the floor for anything not listed specifically below.
+    "claude-opus": {"name": "Claude Opus (OCP)", "reasoning": True, "maxTokens": 64000, "contextWindow": 200000},
+    "claude-sonnet": {"name": "Claude Sonnet (OCP)", "reasoning": True, "maxTokens": 32000, "contextWindow": 200000},
+    "claude-haiku": {"name": "Claude Haiku (OCP)", "reasoning": False, "maxTokens": 32000, "contextWindow": 200000},
+    # Specific ids whose window and/or output exceed their family default. Values are those in
+    # models.json, which is the SPOT (ADR 0003) and is asserted against on every test run.
+    # claude-opus-5-5 MUST be its own row: longest-prefix-wins would otherwise hand it the
+    # "claude-opus-5" row below and under-advertise 64000 against the SPOT's 128000 (CLI 2.1.280
+    # registry: max_output_tokens.default 128000). #309's equality test is what catches that.
+    "claude-opus-5-5": {"name": "Claude Opus (OCP)", "reasoning": True, "maxTokens": 128000, "contextWindow": 1000000},
+    "claude-opus-5": {"name": "Claude Opus (OCP)", "reasoning": True, "maxTokens": 64000, "contextWindow": 1000000},
+    "claude-opus-4-8": {"name": "Claude Opus (OCP)", "reasoning": True, "maxTokens": 64000, "contextWindow": 1000000},
+    "claude-opus-4-7": {"name": "Claude Opus (OCP)", "reasoning": True, "maxTokens": 64000, "contextWindow": 1000000},
+    "claude-sonnet-5": {"name": "Claude Sonnet (OCP)", "reasoning": True, "maxTokens": 64000, "contextWindow": 1000000},
 }
 
 def get_model_meta(mid):
@@ -140,7 +192,18 @@ def get_model_meta(mid):
     for prefix, meta in sorted(model_meta.items(), key=lambda x: -len(x[0])):
         if mid.startswith(prefix):
             return meta
-    return {"name": mid + " (OCP)", "reasoning": False, "maxTokens": 8192}
+    # Unknown id. 8192 is the GLOBAL MINIMUM max_output_tokens.default across all 17 records in
+    # the CLI 2.1.220 registry (distinct values: 8192 / 32000 / 64000). The two records holding
+    # it — claude-3-5-haiku and claude-3-5-sonnet, both default:8192, upper:8192 — are precisely
+    # the ones that reach this line, because "claude-3-5-*" matches none of the family prefixes
+    # above. Raising this to a family-table value would over-advertise those two by 4x. Keep 8192:
+    # under-advertising caps a client lower than a model allows, which is safe; over-advertising
+    # promises capacity that does not exist.
+    #
+    # #309: contextWindow 200000 here for the same reason. It is the smallest window any model in
+    # models.json declares, so an unknown id is capped at a value every known model can honour
+    # rather than being handed a 1M promise the server would then have to truncate.
+    return {"name": mid + " (OCP)", "reasoning": False, "maxTokens": 8192, "contextWindow": 200000}
 
 for mid in model_ids:
     meta = get_model_meta(mid)
@@ -150,7 +213,7 @@ for mid in model_ids:
         "reasoning": meta["reasoning"],
         "input": ["text"],
         "cost": {"input": 0, "output": 0, "cacheRead": 0, "cacheWrite": 0},
-        "contextWindow": 200000,
+        "contextWindow": meta["contextWindow"],
         "maxTokens": meta["maxTokens"]
     })
 
@@ -587,6 +650,20 @@ print(k if k else '')
   echo ""
 
   # Step 5: Detect shell rc files and OS
+  #
+  # Issue #256 FOLD-IN 3 (independent review of the ocp `_curl`/_AUTH_ARGS fix): this is the only
+  # OTHER user-defined bash array in this repo's two CLI scripts (ocp's own audit was scoped to
+  # `ocp` alone -- corrected here rather than left overclaiming "the only array in the whole
+  # script" without naming which script). At the time of that review this array was NOT actually
+  # empty-expandable: all three branches below (fish / macOS / Linux-other) guarantee at least one
+  # element by construction (the macOS branch unconditionally appends ~/.zshrc; the Linux-other
+  # branch has its own explicit fallback right below, keyed off `${#rc_files[@]}` -- the LENGTH
+  # operator, which IS safe on an empty array even under bash 3.2 + set -u, unlike a bare element
+  # expansion). Still fixed with the same `${arr[@]+"${arr[@]}"}` idiom used for `_AUTH_ARGS`
+  # (verified behaviorally, same as that fix, to be a no-op when the array is non-empty): the
+  # invariant above is "one edit away" from breaking (e.g. if the macOS branch's unconditional
+  # zshrc append is ever made conditional) and re-auditing every future edit against a documented
+  # invariant is worse than removing the hazard outright.
   local rc_files=()
   local is_mac=false
   [[ "$(uname)" == "Darwin" ]] && is_mac=true
@@ -612,7 +689,7 @@ print(k if k else '')
   fi
 
   # Step 6: Remove any previously written OCP LAN lines (idempotent) from all rc files
-  for rc_file in "${rc_files[@]}"; do
+  for rc_file in "${rc_files[@]+"${rc_files[@]}"}"; do
     if [[ -f "$rc_file" ]]; then
       local tmp_rc
       tmp_rc=$(mktemp)
@@ -641,7 +718,7 @@ PYEOF
   done
 
   # Step 7: Append new config to all rc files
-  for rc_file in "${rc_files[@]}"; do
+  for rc_file in "${rc_files[@]+"${rc_files[@]}"}"; do
     {
       echo ""
       echo "# OCP LAN (added by ocp connect)"
@@ -654,7 +731,7 @@ PYEOF
   done
 
   echo "  Shell config:"
-  for rc_file in "${rc_files[@]}"; do
+  for rc_file in "${rc_files[@]+"${rc_files[@]}"}"; do
     echo "    ✓ $(basename "$rc_file")"
   done
   echo "    OPENAI_BASE_URL=$base_url/v1"
@@ -728,7 +805,7 @@ PYEOF
 
   echo ""
   echo "  Done. Reload your shell to apply:"
-  for rc_file in "${rc_files[@]}"; do
+  for rc_file in "${rc_files[@]+"${rc_files[@]}"}"; do
     echo "    source $rc_file"
   done
 }
