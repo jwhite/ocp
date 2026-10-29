@@ -2,6 +2,25 @@
 
 ## Unreleased
 
+## v3.42.0 — 2026-09-29
+
+### Added
+
+- **Claude Sonnet 5.5 (`claude-sonnet-5-5`), and the `sonnet` alias now points to it.** Class B.1 — `GET /v1/models` lists one more id, shape unchanged (OpenAI "List models"; ADR 0006). Added to `models.json` (the SPOT, ADR 0003) with the values read id-anchored from the Claude Code CLI **2.1.284** registry: `context.window` 1e6 and `max_output_tokens.default` **128000** — not the neighbouring `claude-sonnet-5`'s 64000, so `ocp-connect` gets its own `claude-sonnet-5-5` row (longest-prefix lookup would otherwise under-advertise 64000, #309) and its OCP-as-primary preference list tries 5.5 first. Every request naming `sonnet`, or omitting `model`, moves to Sonnet 5.5 on upgrade; `claude-sonnet-5` stays as an explicit id for pinning. The registry records `default_effort:"medium"` for 5.5 against `"high"` for Sonnet 5, at the same `tier_2_10` pricing; OCP's `-p` lane passes no `--effort`, and which effort a spawn actually runs at was not observed. Expiry: the registry figures are CLI 2.1.284's; re-read them id-anchored when the CLI moves.
+
+## v3.41.0 — 2026-09-25
+
+### Added
+
+- **An agent's growing conversation can now hit Anthropic's prompt cache (#512, PR 2 of 2).** Class B.1, ADR 0006. No request or response shape changes: this changes how an accepted `/v1/chat/completions` request is handed to `claude -p`.
+  - Every request goes over `--input-format stream-json`, one text block per message. The characters are the same as before; a test pins that the blocks concatenate to exactly the previous text.
+  - Consecutive `tool` results share one block. The tool-continuation note moves from a trailing user block into the system prompt, byte-constant.
+  - OCP puts ONE prompt-cache breakpoint on the last block it sends. The CLI's own final breakpoint lands on a block the CLI appends after OCP's content, so without this, opus 5.5 and sonnet 5 re-wrote the whole conversation on every step. haiku 4.5 did not, which is how the first design was fooled.
+  - Measured on opus 5.5 through OCP with the tool bridge: each step went from ~13.5k tokens written and ~0.6k read to ~240 written, with the whole previous prompt read.
+  - The CLI already uses 3 of the API's 4 breakpoints, and the TTL must fit the CLI's: `OCP_CACHE_BREAKPOINT=1h|5m|off`, and the first 400 that names `cache_control` switches it off for the rest of the boot (`cache_breakpoint_disabled`). Requests already in flight with a breakpoint fail with that one.
+  - `OCP_MULTIBLOCK_INPUT=0` restores the previous input byte for byte. Over-budget text-only conversations keep the text path's truncation. The TUI lane is untouched.
+  - README: env var rows, and § "Per-request tokens and prompt-cache hits".
+
 ## v3.40.0 — 2026-09-25
 
 ### Added
